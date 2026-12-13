@@ -1302,13 +1302,16 @@ export function attachMainFrameResponseTracker(page) {
   return state;
 }
 
-function hasCommittedDocument(status, curUrl, partialHtml) {
+export function hasCommittedDocument(status, curUrl, partialHtml) {
   const urlStr = String(curUrl || "").trim();
   if (!urlStr || urlStr === "about:blank") {
     return false;
   }
   const code = Number(status || 0);
-  if (code > 0 && !(code >= 300 && code < 400)) {
+  if (code >= 300 && code < 400) {
+    return false;
+  }
+  if (code > 0) {
     return true;
   }
   return Boolean(partialHtml) && partialHtml.length >= 200;

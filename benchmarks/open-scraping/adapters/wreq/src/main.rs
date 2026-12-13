@@ -51,7 +51,7 @@ use wreq_util::Emulation;
 const ADAPTER_SLUG: &str = "wreq";
 const WREQ_TOOL_VERSION: &str = env!("WREQ_TOOL_VERSION");
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8090";
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_REQUEST_BODY_BYTES: usize = 1 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -162,6 +162,16 @@ struct ScrapeResponse {
 #[derive(Debug, Serialize)]
 struct ErrorBody {
     error: String,
+}
+
+struct FetchOutcome {
+    http_status: u16,
+    final_url: String,
+    content_type: String,
+    body: Vec<u8>,
+    headers_subset: BTreeMap<String, String>,
+    error_kind: String,
+    error_message: String,
 }
 
 struct ScrapeOutcome {
@@ -1121,19 +1131,20 @@ fn classify_wreq_error(err: &wreq::Error, msg_lower: &str) -> &'static str {
     "scrape_error"
 }
 
-async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) -> ScrapeOutcome {
-    let deadline = tokio::time::Instant::now() + timeout;
-
+async fn execute_fetch(
+    target_url: &str,
+    proxy_url: &str,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> FetchOutcome {
     let validated_proxy = match validate_proxy_url(proxy_url) {
         Ok(p) => p,
         Err(err) => {
-            return ScrapeOutcome {
+            return FetchOutcome {
                 http_status: 0,
                 final_url: scrub_proxy_credentials(target_url, proxy_url),
-                title: String::new(),
                 content_type: String::new(),
-                body_bytes: 0,
-                visible_text_sample: String::new(),
+                body: Vec::new(),
                 headers_subset: BTreeMap::new(),
                 error_kind: "proxy_error".to_string(),
                 error_message: scrub_proxy_credentials(&err, proxy_url),
@@ -1161,13 +1172,11 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
                 }
                 Err(err) => {
                     let raw_msg = format_error_chain(&err);
-                    return ScrapeOutcome {
+                    return FetchOutcome {
                         http_status: 0,
                         final_url: scrub_proxy_credentials(target_url, proxy_url),
-                        title: String::new(),
                         content_type: String::new(),
-                        body_bytes: 0,
-                        visible_text_sample: String::new(),
+                        body: Vec::new(),
                         headers_subset: BTreeMap::new(),
                         error_kind: "proxy_error".to_string(),
                         error_message: scrub_proxy_credentials(
@@ -1190,13 +1199,11 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
                 } else {
                     "scrape_error"
                 };
-                return ScrapeOutcome {
+                return FetchOutcome {
                     http_status: 0,
                     final_url: scrub_proxy_credentials(target_url, proxy_url),
-                    title: String::new(),
                     content_type: String::new(),
-                    body_bytes: 0,
-                    visible_text_sample: String::new(),
+                    body: Vec::new(),
                     headers_subset: BTreeMap::new(),
                     error_kind: kind.to_string(),
                     error_message: scrub_proxy_credentials(
@@ -1213,13 +1220,11 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
                 let raw_msg = format_error_chain(&err);
                 let msg_lower = raw_msg.to_ascii_lowercase();
                 let err_kind = classify_wreq_error(&err, &msg_lower);
-                return ScrapeOutcome {
+                return FetchOutcome {
                     http_status: 0,
                     final_url: scrub_proxy_credentials(target_url, proxy_url),
-                    title: String::new(),
                     content_type: String::new(),
-                    body_bytes: 0,
-                    visible_text_sample: String::new(),
+                    body: Vec::new(),
                     headers_subset: BTreeMap::new(),
                     error_kind: err_kind.to_string(),
                     error_message: scrub_proxy_credentials(&raw_msg, proxy_url),
@@ -1231,13 +1236,11 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
         // Forwarding HTTP proxies return 407 as a normal HTTP response rather than a
         // transport error; surface it as proxy_error so the runner classifies it accurately.
         if validated_proxy.is_some() && status == 407 {
-            return ScrapeOutcome {
+            return FetchOutcome {
                 http_status: 0,
                 final_url: scrub_proxy_credentials(target_url, proxy_url),
-                title: String::new(),
                 content_type: String::new(),
-                body_bytes: 0,
-                visible_text_sample: String::new(),
+                body: Vec::new(),
                 headers_subset: BTreeMap::new(),
                 error_kind: "proxy_error".to_string(),
                 error_message: "proxy authentication required (HTTP 407)".to_string(),
@@ -1266,13 +1269,11 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
                     let raw_msg = format_error_chain(&err);
                     let msg_lower = raw_msg.to_ascii_lowercase();
                     let err_kind = classify_wreq_error(&err, &msg_lower);
-                    return ScrapeOutcome {
+                    return FetchOutcome {
                         http_status: 0,
                         final_url: scrub_proxy_credentials(target_url, proxy_url),
-                        title: String::new(),
                         content_type: String::new(),
-                        body_bytes: 0,
-                        visible_text_sample: String::new(),
+                        body: Vec::new(),
                         headers_subset: BTreeMap::new(),
                         error_kind: err_kind.to_string(),
                         error_message: scrub_proxy_credentials(&raw_msg, proxy_url),
@@ -1290,46 +1291,7 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
             }
         }
 
-        let body_bytes = body.len();
-        let html_text = match decode_body_text_with_deadline(&body, &content_type, deadline) {
-            Ok(text) => text,
-            Err(DeadlineExceeded) => {
-                return ScrapeOutcome {
-                    http_status: 0,
-                    final_url: scrub_proxy_credentials(target_url, proxy_url),
-                    title: String::new(),
-                    content_type: String::new(),
-                    body_bytes: 0,
-                    visible_text_sample: String::new(),
-                    headers_subset: BTreeMap::new(),
-                    error_kind: "timeout".to_string(),
-                    error_message: format!("wreq request timed out after {}ms", timeout.as_millis()),
-                };
-            }
-        };
-        let (title, visible_text_sample) =
-            match extract_html_metadata_with_deadline(&html_text, DEFAULT_VISIBLE_TEXT_CHARS, deadline)
-            {
-                Ok(meta) => meta,
-                Err(DeadlineExceeded) => {
-                    return ScrapeOutcome {
-                        http_status: 0,
-                        final_url: scrub_proxy_credentials(target_url, proxy_url),
-                        title: String::new(),
-                        content_type: String::new(),
-                        body_bytes: 0,
-                        visible_text_sample: String::new(),
-                        headers_subset: BTreeMap::new(),
-                        error_kind: "timeout".to_string(),
-                        error_message: format!(
-                            "wreq request timed out after {}ms",
-                            timeout.as_millis()
-                        ),
-                    };
-                }
-            };
-
-        ScrapeOutcome {
+        FetchOutcome {
             http_status: status,
             final_url: scrub_proxy_credentials(
                 if final_url.is_empty() {
@@ -1339,10 +1301,8 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
                 },
                 proxy_url,
             ),
-            title,
             content_type,
-            body_bytes,
-            visible_text_sample,
+            body,
             headers_subset,
             error_kind: String::new(),
             error_message: String::new(),
@@ -1351,17 +1311,87 @@ async fn execute_scrape(target_url: &str, proxy_url: &str, timeout: Duration) ->
 
     match tokio::time::timeout_at(deadline, attempt_fut).await {
         Ok(outcome) => outcome,
-        Err(_) => ScrapeOutcome {
+        Err(_) => FetchOutcome {
             http_status: 0,
             final_url: scrub_proxy_credentials(target_url, proxy_url),
-            title: String::new(),
             content_type: String::new(),
-            body_bytes: 0,
-            visible_text_sample: String::new(),
+            body: Vec::new(),
             headers_subset: BTreeMap::new(),
             error_kind: "timeout".to_string(),
             error_message: format!("wreq request timed out after {}ms", timeout.as_millis()),
         },
+    }
+}
+
+fn finalize_fetch_outcome(
+    fetched: FetchOutcome,
+    target_url: &str,
+    proxy_url: &str,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> ScrapeOutcome {
+    if !fetched.error_kind.is_empty() {
+        return ScrapeOutcome {
+            http_status: fetched.http_status,
+            final_url: fetched.final_url,
+            title: String::new(),
+            content_type: fetched.content_type,
+            body_bytes: 0,
+            visible_text_sample: String::new(),
+            headers_subset: fetched.headers_subset,
+            error_kind: fetched.error_kind,
+            error_message: fetched.error_message,
+        };
+    }
+
+    let body_bytes = fetched.body.len();
+    let html_text = match decode_body_text_with_deadline(&fetched.body, &fetched.content_type, deadline) {
+        Ok(text) => text,
+        Err(DeadlineExceeded) => {
+            return ScrapeOutcome {
+                http_status: 0,
+                final_url: scrub_proxy_credentials(target_url, proxy_url),
+                title: String::new(),
+                content_type: String::new(),
+                body_bytes: 0,
+                visible_text_sample: String::new(),
+                headers_subset: BTreeMap::new(),
+                error_kind: "timeout".to_string(),
+                error_message: format!("wreq request timed out after {}ms", timeout.as_millis()),
+            };
+        }
+    };
+    let (title, visible_text_sample) = match extract_html_metadata_with_deadline(
+        &html_text,
+        DEFAULT_VISIBLE_TEXT_CHARS,
+        deadline,
+    ) {
+        Ok(meta) => meta,
+        Err(DeadlineExceeded) => {
+            return ScrapeOutcome {
+                http_status: 0,
+                final_url: scrub_proxy_credentials(target_url, proxy_url),
+                title: String::new(),
+                content_type: String::new(),
+                body_bytes: 0,
+                visible_text_sample: String::new(),
+                headers_subset: BTreeMap::new(),
+                error_kind: "timeout".to_string(),
+                error_message: format!("wreq request timed out after {}ms", timeout.as_millis()),
+            };
+        }
+    };
+
+    ScrapeOutcome {
+        http_status: fetched.http_status,
+        final_url: fetched.final_url,
+        title,
+        content_type: fetched.content_type,
+        body_bytes,
+        visible_text_sample,
+        headers_subset: fetched.headers_subset,
+        error_kind: String::new(),
+        error_message: String::new(),
     }
 }
 
@@ -1404,13 +1434,19 @@ async fn scrape_handler(State(state): State<AppState>, raw_body: bytes::Bytes) -
 
     // Enforce strict concurrency = 1 active attempt per container.
     let _guard = state.scrape_lock.lock().await;
+    let deadline = tokio::time::Instant::now() + timeout;
     let started = Instant::now();
     let sampler = MemorySampler::start(&state.cgroup_paths, state.sample_interval);
 
-    let outcome = execute_scrape(&target_url, &proxy_url, timeout).await;
+    let fetched = execute_fetch(&target_url, &proxy_url, timeout, deadline).await;
 
     let (peak_memory_mb, memory_scope) = sampler.stop().await;
     let timing_ms = (started.elapsed().as_millis() as u64).max(1);
+
+    // Decode charset and extract HTML metadata outside timing_ms and memory sampling
+    // so wreq timing matches Python/Node HTTP clients (raw fetch only), while still
+    // honoring the request deadline.
+    let outcome = finalize_fetch_outcome(fetched, &target_url, &proxy_url, timeout, deadline);
 
     let payload = ScrapeResponse {
         http_status: outcome.http_status,

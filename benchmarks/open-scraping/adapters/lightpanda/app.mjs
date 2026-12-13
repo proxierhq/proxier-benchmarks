@@ -8,16 +8,23 @@ import { pathToFileURL } from "node:url";
 import {
   CHALLENGE_SETTLE_MAX_MS,
   DEFAULT_VISIBLE_TEXT_CHARS,
+  NetworkIdleTracker,
+  SETTLE_CAP_MS,
+  SETTLE_QUIET_MS,
   attachMainFrameResponseTracker,
+  computeLoadTimeoutMs,
+  computeSettleTimeoutMs,
   countCodePointsAndSlice,
   extractHtmlMetadata,
   filterHeadersSubset,
+  hasCommittedDocument,
   isTimeoutError,
   looksLikeChallenge,
   readRenderedSnapshot,
   resolveCommandVersion,
   safePageContent,
   serveAdapter,
+  waitForNetworkQuiet,
 } from "../_shared/node_runtime.mjs";
 
 const LIGHTPANDA_BIN = process.env.LIGHTPANDA_BIN || "/usr/local/bin/lightpanda";
@@ -158,8 +165,15 @@ export function createLightpandaScrapeFn({
       }
 
       const tracker = attachMainFrameResponseTracker(page);
+      let loadFired = false;
+      if (typeof page.on === "function") {
+        page.on("load", () => {
+          loadFired = true;
+        });
+      }
       let response = null;
-      const gotoBudget = deadline - Date.now();
+      let loadCapped = false;
+      const gotoBudget = computeLoadTimeoutMs(deadline, timeoutMs);
       if (gotoBudget <= 0) {
         throw new Error(`lightpanda scrape exceeded timeout_ms=${timeoutMs}`);
       }
@@ -172,10 +186,34 @@ export function createLightpandaScrapeFn({
         if (!isTimeoutError(err) || timedOut) {
           throw err;
         }
-        const partial = await safePageContent(page, 2).catch(() => "");
-        if (tracker.status <= 0 && partial.length < 200) {
+        let curUrl = "";
+        try {
+          curUrl = String(page.url?.() || "");
+        } catch {
+          curUrl = "";
+        }
+        const partial = await safePageContent(page, 2, deadline).catch(() => "");
+        if (!hasCommittedDocument(tracker.status, curUrl, partial)) {
           throw err;
         }
+        loadCapped = !loadFired;
+      }
+      if (timedOut) {
+        throw new Error(`lightpanda scrape exceeded timeout_ms=${timeoutMs}`);
+      }
+
+      // Shared post-load network-quiet settle (skipped when load hit LOAD_CAP_MS).
+      if (
+        !loadCapped &&
+        !timedOut &&
+        tracker.requestListenersAttached &&
+        tracker.networkTracker instanceof NetworkIdleTracker &&
+        computeSettleTimeoutMs(deadline) > 0
+      ) {
+        await waitForNetworkQuiet(tracker.networkTracker, deadline, {
+          settleQuietMs: SETTLE_QUIET_MS,
+          settleCapMs: SETTLE_CAP_MS,
+        });
       }
       if (timedOut) {
         throw new Error(`lightpanda scrape exceeded timeout_ms=${timeoutMs}`);
@@ -272,6 +310,7 @@ export function createLightpandaScrapeFn({
         visible_text_is_rendered: renderedTextAvailable,
         headers_subset: headersSubset,
         html,
+        load_capped: loadCapped,
       };
     };
 
