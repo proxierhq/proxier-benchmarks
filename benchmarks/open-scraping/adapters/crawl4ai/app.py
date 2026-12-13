@@ -278,8 +278,16 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             if not snap_url or snap_url == "about:blank":
                 return False
             snap_status = int(s.get("status") or 0)
+            if 300 <= snap_status < 400:
+                return False
             snap_html = str(s.get("html") or "")
-            return (snap_status > 0 and not (300 <= snap_status < 400)) or len(snap_html) >= 200
+            return snap_status > 0 or len(snap_html) >= 200
+
+        def _prune_uncommitted_return_snap() -> None:
+            if tracker_holder.get("return_snap") is not None and not _is_committed_snap(
+                tracker_holder.get("return_snap")
+            ):
+                tracker_holder["return_snap"] = None
 
         try:
             result = await asyncio.wait_for(
@@ -294,6 +302,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             )
             if not has_rescued_snap:
                 raise
+            _prune_uncommitted_return_snap()
             if not tracker_holder.get("load_finished"):
                 tracker_holder["load_capped"] = True
         if not arun_timed_out and time.monotonic() > deadline:
@@ -303,6 +312,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             )
             if not has_rescued_snap:
                 raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
+            _prune_uncommitted_return_snap()
     finally:
         try:
             await crawler.close()
@@ -448,7 +458,8 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             bool(html_text.strip())
             and bool(final_url.strip())
             and final_url.strip().lower() != "about:blank"
-            and ((final_status > 0 and not (300 <= final_status < 400)) or len(html_text) >= 200)
+            and not (300 <= final_status < 400)
+            and (final_status > 0 or len(html_text) >= 200)
         )
         if not has_committed_doc and (
             final_status <= 0

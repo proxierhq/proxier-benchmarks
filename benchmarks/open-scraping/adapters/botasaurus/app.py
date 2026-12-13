@@ -535,59 +535,79 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         nav_timeout = load_budget_ms / 1000.0
         nav_deadline = min(deadline, time.monotonic() + nav_timeout)
         nav_timed_out = False
+        nav_send_timed_out = {"flag": False}
         nav_fn = getattr(driver, "google_get", None)
 
-        # In botasaurus-driver 4.0.101, google_get(timeout=...) only bounds post-navigate
-        # readyState polling while tab.send(Page.navigate) defaults to a 200s wait. Wrap
-        # tab.send temporarily during navigation so every CDP command obeys nav_deadline.
+        # In botasaurus-driver 4.0.101, google_get(timeout=...) starts a fresh readyState
+        # polling timer AFTER Page.navigate (which defaults to a 200s wait) and swallows
+        # exceptions from tab.send inside that loop. Wrap tab.send so Page.navigate obeys
+        # nav_deadline, and pass timeout=0.0 when tab.send is wrapped so Botasaurus's inner
+        # readyState loop exits immediately and hands remaining load waiting to our single
+        # shared wait_for_cdp_readiness_sync(load_cap_ms=rem_load_ms).
         orig_tab_send = getattr(tab, "send", None) if tab is not None else None
-        if tab is not None and callable(orig_tab_send):
+        wrapped_tab_send = tab is not None and callable(orig_tab_send)
+        if wrapped_tab_send:
             def _bounded_tab_send(*args: Any, **kwargs: Any) -> Any:
                 rem_send = nav_deadline - time.monotonic()
                 if rem_send <= 0.05:
+                    nav_send_timed_out["flag"] = True
                     raise TimeoutError("botasaurus navigation exceeded load_cap_ms")
-                if len(args) >= 4:
-                    args_list = list(args)
-                    req_t = args_list[3]
+                try:
+                    if len(args) >= 4:
+                        args_list = list(args)
+                        req_t = args_list[3]
+                        if req_t is None or float(req_t) > rem_send:
+                            args_list[3] = rem_send
+                        return orig_tab_send(*args_list, **kwargs)
+                    req_t = kwargs.get("timeout")
                     if req_t is None or float(req_t) > rem_send:
-                        args_list[3] = rem_send
-                    return orig_tab_send(*args_list, **kwargs)
-                req_t = kwargs.get("timeout")
-                if req_t is None or float(req_t) > rem_send:
-                    kwargs["timeout"] = rem_send
-                return orig_tab_send(*args, **kwargs)
+                        kwargs["timeout"] = rem_send
+                    return orig_tab_send(*args, **kwargs)
+                except Exception as send_exc:
+                    if is_timeout_error(send_exc):
+                        nav_send_timed_out["flag"] = True
+                    raise
 
             tab.send = _bounded_tab_send
 
+        # Restore tab.send BEFORE any timeout rescue reads driver.page_html/current_url.
+        nav_exc: Exception | None = None
         try:
+            call_timeout = 0.0 if wrapped_tab_send else nav_timeout
             if callable(nav_fn):
-                nav_fn(req.url, bypass_cloudflare=False, timeout=nav_timeout)
+                nav_fn(req.url, bypass_cloudflare=False, timeout=call_timeout)
             else:
-                driver.get(req.url, timeout=nav_timeout)
+                driver.get(req.url, timeout=call_timeout)
         except Exception as exc:
-            if not is_timeout_error(exc):
-                raise
-            nav_timed_out = True
-            partial_html = ""
-            try:
-                partial_html = str(driver.page_html or "")
-            except Exception:
-                partial_html = ""
-            cur_status = int(captured["status"] or 0)
-            cur_url = str(getattr(driver, "current_url", "") or captured.get("url") or "").strip().lower()
-            is_committed = (
-                bool(cur_url)
-                and cur_url != "about:blank"
-                and (
-                    (cur_status > 0 and not (300 <= cur_status < 400))
-                    or len(partial_html) >= 200
-                )
-            )
-            if not is_committed:
-                raise
+            nav_exc = exc
         finally:
-            if tab is not None and callable(orig_tab_send):
+            if wrapped_tab_send:
                 tab.send = orig_tab_send
+
+        if nav_exc is not None:
+            if not is_timeout_error(nav_exc):
+                raise nav_exc
+            # When call_timeout=0.0 exits Botasaurus's inner readyState loop early while
+            # nav_deadline still has budget remaining, hand off to wait_for_cdp_readiness_sync.
+            if nav_send_timed_out["flag"] or time.monotonic() >= nav_deadline or not wrapped_tab_send:
+                nav_timed_out = True
+                partial_html = ""
+                try:
+                    partial_html = str(driver.page_html or "")
+                except Exception:
+                    partial_html = ""
+                cur_status = int(captured["status"] or 0)
+                cur_url = str(getattr(driver, "current_url", "") or captured.get("url") or "").strip().lower()
+                is_committed = (
+                    bool(cur_url)
+                    and cur_url != "about:blank"
+                    and (
+                        (cur_status > 0 and not (300 <= cur_status < 400))
+                        or (not (300 <= cur_status < 400) and len(partial_html) >= 200)
+                    )
+                )
+                if not is_committed:
+                    raise nav_exc
 
         def _eval_bota_ready_state(rem_sec: float) -> str | None:
             try:

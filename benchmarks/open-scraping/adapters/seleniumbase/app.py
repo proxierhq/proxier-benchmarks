@@ -381,9 +381,14 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
 
         net_tracker = CDPNetworkIdleTracker()
         load_state = {"fired": False}
+        sb_load_waiters: list[asyncio.Future[None]] = []
 
         def _on_load_event(_event: Any) -> None:
             load_state["fired"] = True
+            while sb_load_waiters:
+                fut = sb_load_waiters.pop()
+                if not fut.done():
+                    fut.set_result(None)
 
         def _on_req_started(event: Any) -> None:
             try:
@@ -435,7 +440,25 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 return
             loop = getattr(sb.cdp, "loop", None)
             if loop is not None and callable(getattr(loop, "run_until_complete", None)):
-                loop.run_until_complete(asyncio.sleep(step))
+                if not load_state["fired"]:
+                    async def _wait_load_or_step() -> None:
+                        if load_state["fired"]:
+                            return
+                        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                        sb_load_waiters.append(fut)
+                        try:
+                            await asyncio.wait_for(fut, timeout=step)
+                        except asyncio.TimeoutError:
+                            pass
+                        finally:
+                            try:
+                                sb_load_waiters.remove(fut)
+                            except ValueError:
+                                pass
+
+                    loop.run_until_complete(_wait_load_or_step())
+                else:
+                    loop.run_until_complete(asyncio.sleep(step))
             else:
                 sb.cdp.sleep(step)
 
@@ -468,10 +491,8 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             is_committed = (
                 bool(snap_url)
                 and snap_url != "about:blank"
-                and (
-                    (snap_status > 0 and not (300 <= snap_status < 400))
-                    or len(snap_html) >= 200
-                )
+                and not (300 <= snap_status < 400)
+                and (snap_status > 0 or len(snap_html) >= 200)
             )
             if not is_committed:
                 raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")

@@ -406,9 +406,11 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
 
         net_tracker = CDPNetworkIdleTracker()
         load_state = {"fired": False}
+        load_event = asyncio.Event()
 
         async def _on_load_event(_event: Any) -> None:
             load_state["fired"] = True
+            load_event.set()
 
         async def _on_req_started(event: Any) -> None:
             net_tracker.on_request_started(str(getattr(event, "request_id", "") or ""))
@@ -464,6 +466,17 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             )
             return str(raw_state) if isinstance(raw_state, str) else None
 
+        async def _wait_zd_step(step: float) -> None:
+            if step <= 0:
+                return
+            if not load_state["fired"]:
+                try:
+                    await asyncio.wait_for(load_event.wait(), timeout=step)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(step)
+
         # Shared readiness policy: capped load/readyState wait (LOAD_CAP_MS) + network-quiet settle.
         if nav_timed_out and not load_state["fired"]:
             load_capped = True
@@ -476,7 +489,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                     hard_deadline=deadline,
                     timeout_sec=timeout_sec,
                     is_loaded=lambda: load_state["fired"],
-                    wait_step=asyncio.sleep,
+                    wait_step=_wait_zd_step,
                     network_tracker=net_tracker,
                     eval_ready_state=_eval_zd_ready_state,
                     load_cap_ms=max(1, rem_load_ms),
