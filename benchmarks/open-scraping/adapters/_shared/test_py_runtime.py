@@ -4387,6 +4387,27 @@ if __name__ == "__main__":
         self.assertTrue(sync_capped)
         self.assertTrue(sync_probe_budget and sync_probe_budget[0] <= 0.03)
 
+        # Probe raising ValueError must NOT be retried without a timeout arg.
+        value_err_calls: list[Any] = []
+
+        def _raising_probe(rem_sec: float = -1.0) -> str:
+            value_err_calls.append(rem_sec)
+            raise ValueError("simulated eval error")
+
+        self.assertTrue(
+            wait_for_cdp_readiness_sync(
+                hard_deadline=time.monotonic() + 0.08,
+                timeout_sec=1.0,
+                is_loaded=lambda: False,
+                drain_step=lambda step: time.sleep(step),
+                eval_ready_state=_raising_probe,
+                load_cap_ms=25,
+                poll_step_sec=0.01,
+                ready_state_interval_sec=0.05,
+            )
+        )
+        self.assertTrue(value_err_calls and all(v > 0 for v in value_err_calls))
+
         async def _check_async_probe() -> tuple[bool, float]:
             at0 = time.monotonic()
 

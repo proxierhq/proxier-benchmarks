@@ -1434,6 +1434,7 @@ def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
         "url": "",
         "nav_seq": 0,
         "network_tracker": net_tracker,
+        "request_listeners_attached": False,
     }
 
     def _on_response(resp: Any) -> None:
@@ -1471,6 +1472,7 @@ def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
 
     if hasattr(page, "on"):
         page.on("response", _on_response)
+        attached_count = 0
         for ev, cb in (
             ("request", _on_request),
             ("requestfinished", _on_request_done),
@@ -1478,8 +1480,10 @@ def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
         ):
             try:
                 page.on(ev, cb)
+                attached_count += 1
             except Exception:
                 pass
+        state["request_listeners_attached"] = attached_count == 3
     return state
 
 
@@ -1629,6 +1633,7 @@ def _call_ready_state_probe(probe: Callable[..., Any], rem_sec: float) -> Any:
     """Invoke eval_ready_state, passing remaining load budget if it accepts a timeout arg."""
     import inspect
 
+    accepts_arg = False
     try:
         sig = inspect.signature(probe)
         params = [
@@ -1636,10 +1641,14 @@ def _call_ready_state_probe(probe: Callable[..., Any], rem_sec: float) -> Any:
             for p in sig.parameters.values()
             if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         ]
-        if params or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()):
-            return probe(rem_sec)
+        accepts_arg = bool(params) or any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+        )
     except (TypeError, ValueError):
-        pass
+        accepts_arg = False
+
+    if accepts_arg:
+        return probe(rem_sec)
     return probe()
 
 
@@ -1759,7 +1768,7 @@ async def wait_for_cdp_readiness_async(
                 last_ready_check = now
                 try:
                     probe_coro = _call_ready_state_probe(eval_ready_state, rem_probe)
-                    state = await asyncio.wait_for(probe_coro, timeout=max(0.005, rem_probe))
+                    state = await asyncio.wait_for(probe_coro, timeout=rem_probe)
                     if time.monotonic() <= load_deadline and str(state or "").strip().lower() == "complete":
                         loaded = True
                         break
@@ -2582,7 +2591,7 @@ def navigate_and_capture_playwright_sync(
     idle_ms = 0 if hit_load_cap else compute_settle_timeout_ms(hard_deadline, settle_cap_ms=settle_cap_ms)
     if idle_ms > 0:
         net_tracker = state.get("network_tracker")
-        if isinstance(net_tracker, CDPNetworkIdleTracker) and net_tracker.has_seen_events:
+        if isinstance(net_tracker, CDPNetworkIdleTracker) and bool(state.get("request_listeners_attached")):
             def _pw_sync_step(step_sec: float) -> None:
                 step_ms = max(10, int(step_sec * 1000))
                 if hasattr(page, "wait_for_timeout"):
@@ -2866,7 +2875,7 @@ async def navigate_and_capture_playwright_async(
     idle_ms = 0 if hit_load_cap else compute_settle_timeout_ms(hard_deadline, settle_cap_ms=settle_cap_ms)
     if idle_ms > 0:
         net_tracker = state.get("network_tracker")
-        if isinstance(net_tracker, CDPNetworkIdleTracker) and net_tracker.has_seen_events:
+        if isinstance(net_tracker, CDPNetworkIdleTracker) and bool(state.get("request_listeners_attached")):
             async def _pw_async_step(step_sec: float) -> None:
                 step_ms = max(10, int(step_sec * 1000))
                 if hasattr(page, "wait_for_timeout"):

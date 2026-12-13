@@ -1993,6 +1993,53 @@ test("navigateAndCapturePlaywright waits for late inflight requests and rejects 
   assert.equal(resLate.visible_text_sample, "hydrated");
   assert.equal(resLate.load_capped, false);
 
+  // 1b. Zero requests before load, then a fetch scheduled 25 ms after load must still be awaited.
+  const postListeners = new Map();
+  const emitPost = (ev, arg) => {
+    for (const fn of postListeners.get(ev) || []) fn(arg);
+  };
+  let postFetchDone = false;
+  const postPage = {
+    url: () => "https://example.com/post-load",
+    mainFrame: () => mainFrame,
+    on(ev, fn) {
+      if (!postListeners.has(ev)) postListeners.set(ev, []);
+      postListeners.get(ev).push(fn);
+    },
+    async goto() {
+      emitPost("response", {
+        status: () => 200,
+        url: () => "https://example.com/post-load",
+        headers: () => ({ "content-type": "text/html" }),
+        request: () => ({ frame: () => mainFrame }),
+      });
+      setTimeout(() => {
+        const reqObj = { url: "https://example.com/api/post" };
+        emitPost("request", reqObj);
+        setTimeout(() => {
+          postFetchDone = true;
+          emitPost("requestfinished", reqObj);
+        }, 80);
+      }, 25);
+    },
+    async waitForLoadState() {},
+    async evaluate() {
+      return {
+        html: `<html><body>${postFetchDone ? "post-ready" : "early"}</body></html>`,
+        innerText: postFetchDone ? "post-ready" : "early",
+        title: "Post",
+        url: "https://example.com/post-load",
+      };
+    },
+  };
+  const resPost = await navigateAndCapturePlaywright(
+    postPage,
+    { url: "https://example.com/post-load", timeout_ms: 5000, capture_screenshot: false },
+    { maxChallengeSettleMs: 0, settleCapMs: 1200 },
+  );
+  assert.equal(postFetchDone, true);
+  assert.equal(resPost.visible_text_sample, "post-ready");
+
   // 2. 302 redirect followed by total stall on about:blank must reject instead of recovering as load_capped.
   const stallListeners = [];
   const stallPage = {

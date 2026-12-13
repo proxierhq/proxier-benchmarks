@@ -1240,6 +1240,7 @@ export function attachMainFrameResponseTracker(page) {
     url: "",
     navSeq: 0,
     networkTracker,
+    requestListenersAttached: false,
   };
 
   const onResponse = (resp) => {
@@ -1283,6 +1284,7 @@ export function attachMainFrameResponseTracker(page) {
 
   if (page && typeof page.on === "function") {
     page.on("response", onResponse);
+    let attachedCount = 0;
     for (const [ev, cb] of [
       ["request", onRequest],
       ["requestfinished", onRequestDone],
@@ -1290,10 +1292,12 @@ export function attachMainFrameResponseTracker(page) {
     ]) {
       try {
         page.on(ev, cb);
+        attachedCount += 1;
       } catch {
         // ignore mock pages without request lifecycle events
       }
     }
+    state.requestListenersAttached = attachedCount === 3;
   }
   return state;
 }
@@ -1739,7 +1743,7 @@ export async function navigateAndCapturePlaywright(
   const idleMs = hitLoadCap ? 0 : computeSettleTimeoutMs(deadline, { settleCapMs });
   if (idleMs > 0) {
     const netTracker = state.networkTracker;
-    if (netTracker instanceof NetworkIdleTracker && netTracker.hasSeenEvents) {
+    if (netTracker instanceof NetworkIdleTracker && state.requestListenersAttached) {
       await waitForNetworkQuiet(netTracker, deadline, {
         settleQuietMs: SETTLE_QUIET_MS,
         settleCapMs,
