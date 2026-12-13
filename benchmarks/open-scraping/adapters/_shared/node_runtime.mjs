@@ -1153,8 +1153,22 @@ export function isNavigationInFlightError(err) {
 
 export function isTimeoutError(err) {
   const name = String(err?.name || "").toLowerCase();
-  const msg = String(err?.message || err || "").toLowerCase();
-  return name.includes("timeout") || msg.includes("timeout") || msg.includes("timed out");
+  if (name.includes("timeout")) {
+    return true;
+  }
+  const code = String(err?.code || "").toLowerCase();
+  if (code === "etimedout") {
+    return true;
+  }
+  const rawMsg = String(err?.message || err || "");
+  // Strip http(s):// URLs (including parentheses in path segments) before inspecting
+  // timeout phrases so target URLs never trigger timeout recovery on non-timeout errors.
+  const sanitized = rawMsg.replace(/https?:\/\/[^\s"'<>]+/gi, " ").toLowerCase();
+  return (
+    sanitized.includes("timed out") ||
+    sanitized.includes("etimedout") ||
+    /\btimeout\b/.test(sanitized)
+  );
 }
 
 export function looksLikeChallenge(httpStatus, headers, title, htmlText, renderedText = null) {
@@ -1302,13 +1316,16 @@ export function attachMainFrameResponseTracker(page) {
   return state;
 }
 
-function hasCommittedDocument(status, curUrl, partialHtml) {
+export function hasCommittedDocument(status, curUrl, partialHtml) {
   const urlStr = String(curUrl || "").trim();
   if (!urlStr || urlStr === "about:blank") {
     return false;
   }
   const code = Number(status || 0);
-  if (code > 0 && !(code >= 300 && code < 400)) {
+  if (code >= 300 && code < 400) {
+    return false;
+  }
+  if (code > 0) {
     return true;
   }
   return Boolean(partialHtml) && partialHtml.length >= 200;

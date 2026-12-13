@@ -240,3 +240,274 @@ test("lightpanda preserves authoritative empty innerText over hidden DOM boilerp
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("lightpanda enforces LOAD_CAP_MS, runs post-load settle, and classifies load_capped accurately", async () => {
+  const { LOAD_CAP_MS } = await import("../_shared/node_runtime.mjs");
+
+  // 1. Caps page.goto timeout at LOAD_CAP_MS even when caller timeout_ms is 60s, and runs
+  // post-load network-quiet settle when request listeners are attached.
+  let seenGotoTimeout = 0;
+  let inflightDone = false;
+  const child1 = makeFakeChild();
+
+  const scrape1 = createLightpandaScrapeFn({
+    spawnImpl: () => child1,
+    pickFreePortImpl: async () => 19994,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => {
+          const emitter = new EventEmitter();
+          const mainFrame = {};
+          return {
+            mainFrame: () => mainFrame,
+            on: (ev, fn) => emitter.on(ev, fn),
+            goto: async (url, opts) => {
+              seenGotoTimeout = opts.timeout;
+              const reqObj = { id: "sub-1" };
+              emitter.emit("response", {
+                status: () => 200,
+                headers: () => ({ "content-type": "text/html" }),
+                url: () => url,
+                frame: () => mainFrame,
+                request: () => ({ isNavigationRequest: () => true }),
+              });
+              emitter.emit("load");
+              emitter.emit("request", reqObj);
+              setTimeout(() => {
+                inflightDone = true;
+                emitter.emit("requestfinished", reqObj);
+              }, 80);
+              return { status: () => 200, headers: () => ({ "content-type": "text/html" }) };
+            },
+            evaluate: async () => ({
+              html: "<html><head><title>OK</title></head><body><main>Rendered Lightpanda article content with enough text.</main></body></html>",
+              innerText: "Rendered Lightpanda article content with enough text.",
+              title: "OK",
+              url: "https://example.com/ok",
+            }),
+            content: async () => "<html><body>ok</body></html>",
+            title: async () => "OK",
+            url: () => "https://example.com/ok",
+          };
+        },
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  const res1 = await scrape1({ url: "https://example.com/ok", timeout_ms: 60000 });
+  assert.equal(res1.http_status, 200);
+  assert.equal(res1.load_capped, false);
+  assert.equal(inflightDone, true, "expected post-load settle to wait for inflight request");
+  assert.ok(seenGotoTimeout > 0 && seenGotoTimeout <= LOAD_CAP_MS, `got ${seenGotoTimeout}`);
+
+  // 2. Timeout before load with committed 200 document rescues with load_capped=true and skips settle.
+  let lateReqSeenDuringSettle = false;
+  const child2 = makeFakeChild();
+  const scrape2 = createLightpandaScrapeFn({
+    spawnImpl: () => child2,
+    pickFreePortImpl: async () => 19993,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => {
+          const emitter = new EventEmitter();
+          const mainFrame = {};
+          return {
+            mainFrame: () => mainFrame,
+            on: (ev, fn) => emitter.on(ev, fn),
+            goto: async (url) => {
+              emitter.emit("response", {
+                status: () => 200,
+                headers: () => ({ "content-type": "text/html" }),
+                url: () => url,
+                frame: () => mainFrame,
+                request: () => ({ isNavigationRequest: () => true }),
+              });
+              const reqObj = { id: "stuck-1" };
+              emitter.emit("request", reqObj);
+              setTimeout(() => {
+                lateReqSeenDuringSettle = true;
+                emitter.emit("requestfinished", reqObj);
+              }, 300);
+              const err = new Error("Navigation timeout of 25000 ms exceeded");
+              err.name = "TimeoutError";
+              throw err;
+            },
+            evaluate: async () => ({
+              html: "<html><head><title>Capped</title></head><body><main>Committed partial Lightpanda page content with enough text.</main></body></html>",
+              innerText: "Committed partial Lightpanda page content with enough text.",
+              title: "Capped",
+              url: "https://example.com/capped",
+            }),
+            content: async () => "<html><body>" + "x".repeat(250) + "</body></html>",
+            title: async () => "Capped",
+            url: () => "https://example.com/capped",
+          };
+        },
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  const res2 = await scrape2({ url: "https://example.com/capped", timeout_ms: 5000 });
+  assert.equal(res2.http_status, 200);
+  assert.equal(res2.load_capped, true);
+  assert.equal(lateReqSeenDuringSettle, false, "settle must be skipped when load_capped=true");
+
+  // 3. 302 redirect stall with >200-char body must NOT be rescued as load_capped=true.
+  const child3 = makeFakeChild();
+  const scrape3 = createLightpandaScrapeFn({
+    spawnImpl: () => child3,
+    pickFreePortImpl: async () => 19992,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => {
+          const emitter = new EventEmitter();
+          const mainFrame = {};
+          return {
+            mainFrame: () => mainFrame,
+            on: (ev, fn) => emitter.on(ev, fn),
+            goto: async (url) => {
+              emitter.emit("response", {
+                status: () => 302,
+                headers: () => ({ location: "https://example.com/next" }),
+                url: () => url,
+                frame: () => mainFrame,
+                request: () => ({ isNavigationRequest: () => true }),
+              });
+              const err = new Error("Navigation timeout exceeded");
+              err.name = "TimeoutError";
+              throw err;
+            },
+            content: async () => "<html><body>" + "Redirecting... ".repeat(30) + "</body></html>",
+            url: () => "https://example.com/old",
+          };
+        },
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  await assert.rejects(
+    () => scrape3({ url: "https://example.com/old", timeout_ms: 5000 }),
+    /Navigation timeout exceeded/,
+  );
+
+  // 4. Late `load` firing during partial DOM extraction after goto timeout must NOT clear load_capped.
+  let lateSettleRan = false;
+  const child4 = makeFakeChild();
+  const scrape4 = createLightpandaScrapeFn({
+    spawnImpl: () => child4,
+    pickFreePortImpl: async () => 19991,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => {
+          const emitter = new EventEmitter();
+          const mainFrame = {};
+          return {
+            mainFrame: () => mainFrame,
+            on: (ev, fn) => emitter.on(ev, fn),
+            goto: async (url) => {
+              emitter.emit("response", {
+                status: () => 200,
+                headers: () => ({ "content-type": "text/html" }),
+                url: () => url,
+                frame: () => mainFrame,
+                request: () => ({ isNavigationRequest: () => true }),
+              });
+              const reqObj = { id: "late-1" };
+              emitter.emit("request", reqObj);
+              setTimeout(() => {
+                lateSettleRan = true;
+                emitter.emit("requestfinished", reqObj);
+              }, 250);
+              const err = new Error("Navigation timeout exceeded");
+              err.name = "TimeoutError";
+              throw err;
+            },
+            content: async () => {
+              // Emit late `load` while safePageContent is awaiting!
+              emitter.emit("load");
+              return "<html><body>" + "x".repeat(250) + "</body></html>";
+            },
+            evaluate: async () => ({
+              html: "<html><head><title>LateLoad</title></head><body><main>Committed partial Lightpanda page content with enough text.</main></body></html>",
+              innerText: "Committed partial Lightpanda page content with enough text.",
+              title: "LateLoad",
+              url: "https://example.com/late-load",
+            }),
+            title: async () => "LateLoad",
+            url: () => "https://example.com/late-load",
+          };
+        },
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  const res4 = await scrape4({ url: "https://example.com/late-load", timeout_ms: 5000 });
+  assert.equal(res4.http_status, 200);
+  assert.equal(res4.load_capped, true, "late load event during partial capture must not clear load_capped");
+  assert.equal(lateSettleRan, false, "settle must stay skipped when load fired after timeout");
+
+  // 5. Non-timeout navigation error containing /timeout-guide in the URL must NOT be rescued.
+  const { isTimeoutError } = await import("../_shared/node_runtime.mjs");
+  assert.equal(
+    isTimeoutError(new Error('net::ERR_ABORTED at "https://example.com/timeout-guide"')),
+    false,
+  );
+  assert.equal(
+    isTimeoutError(new Error('net::ERR_ABORTED at "https://example.com/guide(v2)/timeout-guide"')),
+    false,
+  );
+  assert.equal(
+    isTimeoutError(new Error("Page.goto: Timeout 25000ms exceeded.")),
+    true,
+  );
+
+  const child5 = makeFakeChild();
+  const scrape5 = createLightpandaScrapeFn({
+    spawnImpl: () => child5,
+    pickFreePortImpl: async () => 19990,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => {
+          const emitter = new EventEmitter();
+          const mainFrame = {};
+          return {
+            mainFrame: () => mainFrame,
+            on: (ev, fn) => emitter.on(ev, fn),
+            goto: async (url) => {
+              emitter.emit("response", {
+                status: () => 200,
+                headers: () => ({ "content-type": "text/html" }),
+                url: () => url,
+                frame: () => mainFrame,
+                request: () => ({ isNavigationRequest: () => true }),
+              });
+              throw new Error(`net::ERR_ABORTED navigating to ${url}`);
+            },
+            content: async () => "<html><body>" + "x".repeat(250) + "</body></html>",
+            url: () => "https://example.com/timeout-guide",
+          };
+        },
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  await assert.rejects(
+    () => scrape5({ url: "https://example.com/timeout-guide", timeout_ms: 5000 }),
+    /ERR_ABORTED/,
+  );
+});
