@@ -57,11 +57,12 @@ jobs:
 
       - name: Python adapter runtime & version checker tests
         run: |
-          python3 -m unittest benchmarks/open-scraping/adapters/_shared/test_py_runtime.py
+          PYTHONPATH=benchmarks/open-scraping/adapters python3 -m unittest benchmarks/open-scraping/adapters/_shared/test_py_runtime.py
+          PYTHONPATH=benchmarks/open-scraping/adapters python3 -m unittest benchmarks/open-scraping/adapters/_shared/test_readiness_e2e.py
           python3 -m unittest benchmarks/open-scraping/scripts/test_check_contender_versions.py
 
       - name: Node adapter runtime tests
-        run: node --test benchmarks/open-scraping/adapters/_shared/test_node_runtime.mjs benchmarks/open-scraping/adapters/firecrawl/test_firecrawl_proxy.mjs benchmarks/open-scraping/adapters/lightpanda/test_lightpanda.mjs
+        run: node --test benchmarks/open-scraping/adapters/_shared/test_node_runtime.mjs benchmarks/open-scraping/adapters/_shared/test_readiness_e2e.mjs benchmarks/open-scraping/adapters/firecrawl/test_firecrawl_proxy.mjs benchmarks/open-scraping/adapters/lightpanda/test_lightpanda.mjs
 
   rust-adapter-test:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
