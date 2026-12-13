@@ -13,6 +13,7 @@ from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
     attach_main_frame_response_tracker,
+    compute_load_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
     is_timeout_error,
@@ -90,10 +91,11 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             page.on("domcontentloaded", _on_domcontentloaded)
 
         rem_setup_ms = int((deadline - time.monotonic()) * 1000)
+        load_cap_ms = compute_load_timeout_ms(deadline, timeout_sec)
         if rem_setup_ms > 0:
-            if hasattr(page, "set_default_navigation_timeout"):
+            if hasattr(page, "set_default_navigation_timeout") and load_cap_ms > 0:
                 try:
-                    page.set_default_navigation_timeout(rem_setup_ms)
+                    page.set_default_navigation_timeout(load_cap_ms)
                 except Exception:
                     pass
             if hasattr(page, "set_default_timeout"):
@@ -138,10 +140,10 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     response = None
     try:
         with StealthySession(**session_kwargs) as session:
-            rem_ms = int((deadline - time.monotonic()) * 1000)
-            if rem_ms <= 0:
+            load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
+            if load_budget_ms <= 0:
                 raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
-            response = session.fetch(req.url, timeout=rem_ms)
+            response = session.fetch(req.url, timeout=load_budget_ms)
     except Exception as exc:
         if not is_timeout_error(exc):
             raise
@@ -171,6 +173,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 headers_subset=headers_subset,
                 html=rescued_html,
                 screenshot_bytes=None,
+                load_capped=True,
             )
         raise
 

@@ -13,10 +13,12 @@ from typing import Any
 from botasaurus_driver import Driver
 
 from _shared.py_runtime import (
+    CDPNetworkIdleTracker,
     CHALLENGE_SETTLE_MAX_SEC,
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    compute_load_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
     init_cdp_nav_state,
@@ -32,6 +34,7 @@ from _shared.py_runtime import (
     run_worker_cli,
     select_cdp_final_url,
     serve_adapter,
+    wait_for_cdp_readiness_sync,
 )
 
 
@@ -461,6 +464,8 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             except Exception:
                 pass
 
+        net_tracker = CDPNetworkIdleTracker()
+        load_state = {"fired": False}
         tab = getattr(driver, "_tab", None)
         if tab is not None and hasattr(tab, "add_handler"):
             try:
@@ -494,16 +499,42 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                     except Exception:
                         pass
 
+                def _on_load_event(_event: Any) -> None:
+                    load_state["fired"] = True
+
+                def _on_req_started(event: Any) -> None:
+                    try:
+                        net_tracker.on_request_started(str(getattr(event, "request_id", "") or ""))
+                    except Exception:
+                        pass
+
+                def _on_req_finished(event: Any) -> None:
+                    try:
+                        net_tracker.on_request_finished(str(getattr(event, "request_id", "") or ""))
+                    except Exception:
+                        pass
+
                 if hasattr(b_cdp, "page") and hasattr(b_cdp.page, "FrameNavigated"):
                     tab.add_handler(b_cdp.page.FrameNavigated, _on_frame_navigated)
                 if hasattr(b_cdp, "page") and hasattr(b_cdp.page, "NavigatedWithinDocument"):
                     tab.add_handler(b_cdp.page.NavigatedWithinDocument, _on_same_doc_nav)
+                if hasattr(b_cdp, "page") and hasattr(b_cdp.page, "LoadEventFired"):
+                    tab.add_handler(b_cdp.page.LoadEventFired, _on_load_event)
+                if hasattr(b_cdp, "network") and hasattr(b_cdp.network, "RequestWillBeSent"):
+                    tab.add_handler(b_cdp.network.RequestWillBeSent, _on_req_started)
+                if hasattr(b_cdp, "network") and hasattr(b_cdp.network, "LoadingFinished"):
+                    tab.add_handler(b_cdp.network.LoadingFinished, _on_req_finished)
+                if hasattr(b_cdp, "network") and hasattr(b_cdp.network, "LoadingFailed"):
+                    tab.add_handler(b_cdp.network.LoadingFailed, _on_req_finished)
             except Exception:
                 pass
 
-        nav_timeout = deadline - time.monotonic()
-        if nav_timeout <= 0:
+        load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
+        if load_budget_ms <= 0:
             raise TimeoutError("botasaurus scrape exceeded timeout_ms before navigation")
+        nav_timeout = load_budget_ms / 1000.0
+        nav_deadline = min(deadline, time.monotonic() + nav_timeout)
+        nav_timed_out = False
         nav_fn = getattr(driver, "google_get", None)
         try:
             if callable(nav_fn):
@@ -513,13 +544,50 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         except Exception as exc:
             if not is_timeout_error(exc):
                 raise
+            nav_timed_out = True
             partial_html = ""
             try:
                 partial_html = str(driver.page_html or "")
             except Exception:
                 partial_html = ""
-            if int(captured["status"]) <= 0 and len(partial_html) < 200:
+            cur_status = int(captured["status"] or 0)
+            cur_url = str(getattr(driver, "current_url", "") or captured.get("url") or "").strip().lower()
+            is_committed = (
+                bool(cur_url)
+                and cur_url != "about:blank"
+                and (
+                    (cur_status > 0 and not (300 <= cur_status < 400))
+                    or len(partial_html) >= 200
+                )
+            )
+            if not is_committed:
                 raise
+
+        def _eval_bota_ready_state(rem_sec: float) -> str | None:
+            try:
+                res = driver.run_js("return document.readyState;", timeout=min(1.0, rem_sec))
+                return str(res) if isinstance(res, str) else None
+            except TypeError:
+                res = driver.run_js("return document.readyState;")
+                return str(res) if isinstance(res, str) else None
+
+        # Shared readiness policy: capped load/readyState wait (LOAD_CAP_MS) + network-quiet settle.
+        if nav_timed_out:
+            load_capped = True
+        else:
+            rem_load_ms = int((nav_deadline - time.monotonic()) * 1000)
+            if not load_state["fired"] and rem_load_ms <= 0:
+                load_capped = True
+            else:
+                load_capped = wait_for_cdp_readiness_sync(
+                    hard_deadline=deadline,
+                    timeout_sec=timeout_sec,
+                    is_loaded=lambda: load_state["fired"],
+                    drain_step=lambda step: time.sleep(step),
+                    network_tracker=net_tracker,
+                    eval_ready_state=_eval_bota_ready_state,
+                    load_cap_ms=max(1, rem_load_ms),
+                )
 
         snap = _read_botasaurus_snapshot(driver, captured, deadline)
 
@@ -537,7 +605,6 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 snap["inner_text"] if snap["has_inner_text"] else None,
             )
             or int(snap["status"]) in (403, 429, 503)
-            or (snap["has_inner_text"] and len(str(snap["inner_text"] or "")) < 500)
         )
         if needs_bypass and time.monotonic() < settle_deadline:
             if not _run_bounded_cloudflare_bypass(driver, settle_deadline):
@@ -620,6 +687,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,
+            load_capped=load_capped,
         )
     finally:
         if driver_busy:

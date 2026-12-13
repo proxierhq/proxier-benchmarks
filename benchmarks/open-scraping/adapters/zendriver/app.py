@@ -12,10 +12,12 @@ import zendriver as zd
 from zendriver import cdp
 
 from _shared.py_runtime import (
+    CDPNetworkIdleTracker,
     CHALLENGE_SETTLE_MAX_SEC,
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    compute_load_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
     init_cdp_nav_state,
@@ -29,6 +31,7 @@ from _shared.py_runtime import (
     resolve_package_version,
     select_cdp_final_url,
     serve_adapter,
+    wait_for_cdp_readiness_async,
 )
 
 _DEFAULT_PORTS = {
@@ -67,32 +70,6 @@ def _matches_proxy_origin(auth_challenge: Any, proxy_server: str) -> bool:
     if proxy_hp is None or chal_hp is None:
         return False
     return proxy_hp[1] is not None and chal_hp[1] is not None and proxy_hp == chal_hp
-
-
-async def _wait_for_document_ready(
-    page: Any,
-    deadline: float,
-    *,
-    max_wait_sec: float = 2.0,
-) -> None:
-    """Wait briefly for document.readyState === 'complete' within remaining budget."""
-    ready_deadline = min(deadline, time.monotonic() + max(0.0, max_wait_sec))
-    while time.monotonic() < ready_deadline:
-        rem = ready_deadline - time.monotonic()
-        if rem <= 0.05:
-            break
-        try:
-            ready_state: Any = await asyncio.wait_for(
-                page.evaluate("document.readyState"),
-                timeout=min(1.0, rem),
-            )
-            if isinstance(ready_state, str) and ready_state.strip().lower() == "complete":
-                return
-        except Exception:
-            pass
-        sleep_sec = min(0.2, ready_deadline - time.monotonic())
-        if sleep_sec > 0:
-            await asyncio.sleep(sleep_sec)
 
 
 async def _read_zendriver_snapshot(
@@ -427,42 +404,86 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                 frame_id=str(getattr(event, "frame_id", "") or ""),
             )
 
+        net_tracker = CDPNetworkIdleTracker()
+        load_state = {"fired": False}
+
+        async def _on_load_event(_event: Any) -> None:
+            load_state["fired"] = True
+
+        async def _on_req_started(event: Any) -> None:
+            net_tracker.on_request_started(str(getattr(event, "request_id", "") or ""))
+
+        async def _on_req_finished(event: Any) -> None:
+            net_tracker.on_request_finished(str(getattr(event, "request_id", "") or ""))
+
         page.add_handler(cdp.network.ResponseReceived, _on_response)
         if hasattr(cdp, "page") and hasattr(cdp.page, "FrameNavigated"):
             page.add_handler(cdp.page.FrameNavigated, _on_frame_navigated)
         if hasattr(cdp, "page") and hasattr(cdp.page, "NavigatedWithinDocument"):
             page.add_handler(cdp.page.NavigatedWithinDocument, _on_same_doc_nav)
+        if hasattr(cdp, "page") and hasattr(cdp.page, "LoadEventFired"):
+            page.add_handler(cdp.page.LoadEventFired, _on_load_event)
+        if hasattr(cdp, "network") and hasattr(cdp.network, "RequestWillBeSent"):
+            page.add_handler(cdp.network.RequestWillBeSent, _on_req_started)
+        if hasattr(cdp, "network") and hasattr(cdp.network, "LoadingFinished"):
+            page.add_handler(cdp.network.LoadingFinished, _on_req_finished)
+        if hasattr(cdp, "network") and hasattr(cdp.network, "LoadingFailed"):
+            page.add_handler(cdp.network.LoadingFailed, _on_req_finished)
 
-        nav_timeout = deadline - time.monotonic()
-        if nav_timeout <= 0:
+        load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
+        if load_budget_ms <= 0:
             raise asyncio.TimeoutError("zendriver scrape exceeded timeout_ms before navigation")
+        nav_deadline = min(deadline, time.monotonic() + load_budget_ms / 1000.0)
+        nav_timed_out = False
         try:
-            await asyncio.wait_for(page.get(req.url), timeout=nav_timeout)
+            await asyncio.wait_for(page.get(req.url), timeout=load_budget_ms / 1000.0)
         except asyncio.TimeoutError:
-            if int(captured["status"]) <= 0:
+            nav_timed_out = True
+            cur_status = int(captured["status"] or 0)
+            cur_url = str(
+                captured.get("url")
+                or getattr(getattr(page, "target", None), "url", "")
+                or getattr(page, "url", "")
+                or ""
+            ).strip().lower()
+            is_committed = (
+                bool(cur_url)
+                and cur_url != "about:blank"
+                and cur_status > 0
+                and not (300 <= cur_status < 400)
+            )
+            if not is_committed:
                 raise
 
-        rem_body = deadline - time.monotonic()
-        if rem_body > 0:
-            try:
-                await asyncio.wait_for(page.wait_for("body"), timeout=min(4.0, rem_body))
-            except Exception:
-                pass
-
-        # Wait briefly for document.readyState === "complete" within remaining budget
-        # so SPA hydration settles before reading the initial snapshot.
-        reserve_sec = min(2.0, timeout_sec * 0.15)
-        ready_deadline = deadline - reserve_sec
-        if ready_deadline > time.monotonic():
-            await _wait_for_document_ready(
-                page,
-                deadline=ready_deadline,
-                max_wait_sec=2.0,
+        async def _eval_zd_ready_state(rem_sec: float) -> str | None:
+            raw_state: Any = await asyncio.wait_for(
+                page.evaluate("document.readyState"),
+                timeout=min(1.0, rem_sec),
             )
+            return str(raw_state) if isinstance(raw_state, str) else None
+
+        # Shared readiness policy: capped load/readyState wait (LOAD_CAP_MS) + network-quiet settle.
+        if nav_timed_out:
+            load_capped = True
+        else:
+            rem_load_ms = int((nav_deadline - time.monotonic()) * 1000)
+            if not load_state["fired"] and rem_load_ms <= 0:
+                load_capped = True
+            else:
+                load_capped = await wait_for_cdp_readiness_async(
+                    hard_deadline=deadline,
+                    timeout_sec=timeout_sec,
+                    is_loaded=lambda: load_state["fired"],
+                    wait_step=asyncio.sleep,
+                    network_tracker=net_tracker,
+                    eval_ready_state=_eval_zd_ready_state,
+                    load_cap_ms=max(1, rem_load_ms),
+                )
 
         snap = await _read_zendriver_snapshot(page, captured, deadline)
 
-        # Bounded challenge-settle loop (up to 12s within timeout_ms).
+        # Bounded challenge-settle loop (CHALLENGE_SETTLE_MAX_SEC).
+        reserve_sec = min(2.0, timeout_sec * 0.15)
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
         while time.monotonic() < settle_deadline and looks_like_challenge(
             snap["status"],
@@ -512,6 +533,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,
+            load_capped=load_capped,
         )
     finally:
         try:

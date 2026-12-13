@@ -14,10 +14,12 @@ import mycdp
 from seleniumbase import SB
 
 from _shared.py_runtime import (
+    CDPNetworkIdleTracker,
     CHALLENGE_SETTLE_MAX_SEC,
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    compute_load_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
     init_cdp_nav_state,
@@ -32,6 +34,7 @@ from _shared.py_runtime import (
     run_worker_cli,
     select_cdp_final_url,
     serve_adapter,
+    wait_for_cdp_readiness_sync,
 )
 
 
@@ -376,40 +379,95 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             except Exception:
                 pass
 
+        net_tracker = CDPNetworkIdleTracker()
+        load_state = {"fired": False}
+
+        def _on_load_event(_event: Any) -> None:
+            load_state["fired"] = True
+
+        def _on_req_started(event: Any) -> None:
+            try:
+                net_tracker.on_request_started(str(getattr(event, "request_id", "") or ""))
+            except Exception:
+                pass
+
+        def _on_req_finished(event: Any) -> None:
+            try:
+                net_tracker.on_request_finished(str(getattr(event, "request_id", "") or ""))
+            except Exception:
+                pass
+
         sb.cdp.add_handler(mycdp.network.ResponseReceived, _on_response)
         if hasattr(mycdp, "page") and hasattr(mycdp.page, "FrameNavigated"):
             sb.cdp.add_handler(mycdp.page.FrameNavigated, _on_frame_navigated)
         if hasattr(mycdp, "page") and hasattr(mycdp.page, "NavigatedWithinDocument"):
             sb.cdp.add_handler(mycdp.page.NavigatedWithinDocument, _on_same_doc_nav)
+        if hasattr(mycdp, "page") and hasattr(mycdp.page, "LoadEventFired"):
+            sb.cdp.add_handler(mycdp.page.LoadEventFired, _on_load_event)
+        if hasattr(mycdp, "network") and hasattr(mycdp.network, "RequestWillBeSent"):
+            sb.cdp.add_handler(mycdp.network.RequestWillBeSent, _on_req_started)
+        if hasattr(mycdp, "network") and hasattr(mycdp.network, "LoadingFinished"):
+            sb.cdp.add_handler(mycdp.network.LoadingFinished, _on_req_finished)
+        if hasattr(mycdp, "network") and hasattr(mycdp.network, "LoadingFailed"):
+            sb.cdp.add_handler(mycdp.network.LoadingFailed, _on_req_finished)
 
         nav_timed_out = False
-        nav_reserve_sec = min(4.0, max(1.5, timeout_sec * 0.15))
-        rem_before_nav = deadline - time.monotonic()
-        if rem_before_nav <= 0.05:
+        load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
+        if load_budget_ms <= 0:
             raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
-        if rem_before_nav > nav_reserve_sec + 0.5:
-            nav_deadline = deadline - nav_reserve_sec
-        else:
-            nav_deadline = min(deadline, time.monotonic() + max(0.05, rem_before_nav / 2.0))
+        nav_deadline = min(deadline, time.monotonic() + load_budget_ms / 1000.0)
         try:
             _cdp_run_bounded(sb, sb.cdp.page.get(req.url), nav_deadline)
         except TimeoutError:
             nav_timed_out = True
 
-        if not nav_timed_out and (deadline - time.monotonic()) > 1.5:
-            try:
-                _cdp_run_bounded(sb, sb.cdp.page.wait(), deadline, cap_sec=2.0)
-            except Exception:
-                pass
+        def _eval_sb_ready_state(rem_sec: float) -> str | None:
+            res = _cdp_run_bounded(
+                sb,
+                sb.cdp.page.evaluate("document.readyState"),
+                min(deadline, time.monotonic() + rem_sec),
+                cap_sec=min(1.0, rem_sec),
+            )
+            return str(res) if isinstance(res, str) else None
+
+        # Shared readiness policy: capped load/readyState wait (LOAD_CAP_MS) + network-quiet settle.
+        if nav_timed_out:
+            load_capped = True
+        else:
+            rem_load_ms = int((nav_deadline - time.monotonic()) * 1000)
+            if not load_state["fired"] and rem_load_ms <= 0:
+                load_capped = True
+            else:
+                load_capped = wait_for_cdp_readiness_sync(
+                    hard_deadline=deadline,
+                    timeout_sec=timeout_sec,
+                    is_loaded=lambda: load_state["fired"],
+                    drain_step=lambda step: sb.cdp.sleep(step),
+                    network_tracker=net_tracker,
+                    eval_ready_state=_eval_sb_ready_state,
+                    load_cap_ms=max(1, rem_load_ms),
+                )
 
         if nav_timed_out and time.monotonic() >= deadline and int(captured["status"]) <= 0:
             raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
 
         snap = _read_sb_snapshot(sb, captured, deadline)
-        if nav_timed_out and int(snap["status"]) <= 0 and len(str(snap["html"] or "")) < 200:
-            raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
+        if nav_timed_out:
+            snap_status = int(snap["status"] or 0)
+            snap_html = str(snap["html"] or "")
+            snap_url = str(snap.get("url") or snap.get("cap_url") or "").strip().lower()
+            is_committed = (
+                bool(snap_url)
+                and snap_url != "about:blank"
+                and (
+                    (snap_status > 0 and not (300 <= snap_status < 400))
+                    or len(snap_html) >= 200
+                )
+            )
+            if not is_committed:
+                raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
 
-        # Bounded challenge-settle loop (up to 12s within timeout_ms) for JS challenges.
+        # Bounded challenge-settle loop (CHALLENGE_SETTLE_MAX_SEC) for JS challenges.
         reserve_sec = min(2.0, timeout_sec * 0.15)
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
         while time.monotonic() < settle_deadline and looks_like_challenge(
@@ -460,6 +518,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,
+            load_capped=load_capped,
         )
 
 
