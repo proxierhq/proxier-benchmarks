@@ -22,6 +22,7 @@ const SLOW_SUBRESOURCE_MS = 5000;
 
 function startSlowResourceServer() {
   return new Promise((resolve, reject) => {
+    const activeTimers = new Set();
     const srv = http.createServer((req, res) => {
       if (req.url === "/slow-page") {
         const body =
@@ -36,10 +37,17 @@ function startSlowResourceServer() {
       }
       if (req.url === "/slow.js") {
         const timer = setTimeout(() => {
-          res.writeHead(200, { "Content-Type": "application/javascript" });
-          res.end("window.__slowLoaded = true;\n");
+          activeTimers.delete(timer);
+          if (!res.destroyed) {
+            res.writeHead(200, { "Content-Type": "application/javascript" });
+            res.end("window.__slowLoaded = true;\n");
+          }
         }, SLOW_SUBRESOURCE_MS);
-        req.on("close", () => clearTimeout(timer));
+        activeTimers.add(timer);
+        req.on("close", () => {
+          clearTimeout(timer);
+          activeTimers.delete(timer);
+        });
         return;
       }
       res.writeHead(404);
@@ -48,7 +56,13 @@ function startSlowResourceServer() {
     srv.on("error", reject);
     srv.listen(0, "127.0.0.1", () => {
       const addr = srv.address();
-      resolve({ server: srv, baseUrl: `http://127.0.0.1:${addr.port}` });
+      const closeAll = () => {
+        for (const t of activeTimers) clearTimeout(t);
+        activeTimers.clear();
+        srv.closeAllConnections?.();
+        return new Promise((done) => srv.close(done));
+      };
+      resolve({ server: srv, baseUrl: `http://127.0.0.1:${addr.port}`, closeAll });
     });
   });
 }
@@ -72,7 +86,7 @@ function makeLocalHTTPPage(baseUrl) {
       title: "Slow Resource Parity Page",
       url: currentUrl,
     }),
-    goto: async (url, { timeout = 25000 } = {}) => {
+    goto: async (url, { waitUntil = "load", timeout = 25000 } = {}) => {
       const navDeadline = Date.now() + timeout;
       const docResp = await fetch(url);
       currentHtml = await docResp.text();
@@ -86,6 +100,11 @@ function makeLocalHTTPPage(baseUrl) {
         request: () => ({ isNavigationRequest: () => true }),
       });
 
+      // Respect waitUntil faithfully so regressing `load` -> `domcontentloaded` fails parity tests.
+      if (waitUntil !== "load") {
+        return { status: () => docResp.status, headers: () => headers };
+      }
+
       const subReq = { id: "slow-js" };
       emitter.emit("request", subReq);
       const ac = new AbortController();
@@ -96,7 +115,7 @@ function makeLocalHTTPPage(baseUrl) {
         await subResp.text();
         emitter.emit("requestfinished", subReq);
         emitter.emit("load");
-      } catch (err) {
+      } catch {
         emitter.emit("requestfailed", subReq);
         const timeoutErr = new Error(`Page.goto: Timeout ${timeout}ms exceeded.`);
         timeoutErr.name = "TimeoutError";
@@ -124,7 +143,7 @@ function makeFakeChild() {
 }
 
 test("Node Playwright and Lightpanda enforce identical 5-second slow-resource readiness", async () => {
-  const { server, baseUrl } = await startSlowResourceServer();
+  const { baseUrl, closeAll } = await startSlowResourceServer();
   const pageUrl = `${baseUrl}/slow-page`;
 
   try {
@@ -138,7 +157,7 @@ test("Node Playwright and Lightpanda enforce identical 5-second slow-resource re
       return { res, elapsedMs: Date.now() - t0 };
     };
 
-    const runLightpanda = async (timeoutMs) => {
+    const runLightpanda = async (loadCapMs) => {
       const t0 = Date.now();
       const scrape = createLightpandaScrapeFn({
         spawnImpl: () => makeFakeChild(),
@@ -151,18 +170,20 @@ test("Node Playwright and Lightpanda enforce identical 5-second slow-resource re
           disconnect: async () => {},
         }),
         deadlineGraceMs: 200,
+        loadCapMs,
       });
-      const res = await scrape({ url: pageUrl, timeout_ms: timeoutMs });
+      // Always give 15s total budget so capped Lightpanda has ~13.8s remaining;
+      // if Lightpanda erroneously ran settle after load_capped=true, elapsedMs would jump by +500ms..2500ms.
+      const res = await scrape({ url: pageUrl, timeout_ms: 15000 });
       return { res, elapsedMs: Date.now() - t0 };
     };
 
     // Run uncapped and capped checks in parallel so total wall time stays ~5.6s.
     const [pwUncapped, lpUncapped, pwCapped, lpCapped] = await Promise.all([
       runPlaywright(7000),
-      runLightpanda(15000),
+      runLightpanda(7000),
       runPlaywright(1200),
-      // With timeout_ms=2600, computeLoadTimeoutMs reserves 1500ms -> ~1100ms load cap (< 5s).
-      runLightpanda(2600),
+      runLightpanda(1200),
     ]);
 
     const minUncappedMs = SLOW_SUBRESOURCE_MS + SETTLE_QUIET_MS - 150;
@@ -192,10 +213,13 @@ test("Node Playwright and Lightpanda enforce identical 5-second slow-resource re
     ]) {
       assert.equal(run.res.http_status, 200, `${label}: expected rescued HTTP 200`);
       assert.equal(run.res.load_capped, true, `${label}: expected load_capped=true`);
-      assert.ok(run.elapsedMs >= 950, `${label}: capped too early (${run.elapsedMs}ms)`);
-      assert.ok(run.elapsedMs < 2000, `${label}: must skip settle after cap (${run.elapsedMs}ms)`);
+      assert.ok(run.elapsedMs >= 1050, `${label}: capped too early (${run.elapsedMs}ms)`);
+      assert.ok(
+        run.elapsedMs < 1550,
+        `${label}: must skip 500ms+ post-load settle after load_capped=true (${run.elapsedMs}ms)`,
+      );
     }
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await closeAll();
   }
 });

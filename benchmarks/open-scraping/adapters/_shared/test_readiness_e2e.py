@@ -12,13 +12,14 @@ and load_capped telemetry across:
 from __future__ import annotations
 
 import asyncio
+import http.client
 import http.server
 import socketserver
 import threading
 import time
 import unittest
 from typing import Any
-from urllib.request import urlopen
+from urllib.parse import urlsplit
 
 from _shared.py_runtime import (
     CDPNetworkIdleTracker,
@@ -36,6 +37,11 @@ SLOW_SUBRESOURCE_SEC = 5.0
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[http.server.BaseHTTPRequestHandler]) -> None:
+        self.stop_event = threading.Event()
+        super().__init__(server_address, handler_cls)
 
 
 class _SlowResourceHandler(http.server.BaseHTTPRequestHandler):
@@ -59,22 +65,83 @@ class _SlowResourceHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path == "/slow.js":
-            time.sleep(SLOW_SUBRESOURCE_SEC)
+            stop_ev: threading.Event = getattr(self.server, "stop_event")
+            if stop_ev.wait(timeout=SLOW_SUBRESOURCE_SEC):
+                return
             body = b"window.__slowLoaded = true;\n"
-            self.send_response(200)
-            self.send_header("Content-Type", "application/javascript")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                # Client closed socket early on capped navigation timeout.
+                return
             return
 
         self.send_response(404)
         self.end_headers()
 
 
+class _CancellableHTTPFetch:
+    """Real loopback HTTP GET whose underlying socket can be aborted immediately on cap/teardown."""
+
+    def __init__(self, url: str, timeout_sec: float = 10.0) -> None:
+        parsed = urlsplit(url)
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or 80
+        self._path = parsed.path or "/"
+        self._timeout = timeout_sec
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._cancelled = False
+
+    def run(self) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
+        with self._lock:
+            if self._cancelled:
+                conn.close()
+                raise TimeoutError("request cancelled before connect")
+            self._conn = conn
+        try:
+            conn.request("GET", self._path, headers={"Connection": "close"})
+            resp = conn.getresponse()
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            body = resp.read()
+            return resp.status, headers, body
+        finally:
+            with self._lock:
+                self._conn = None
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            conn = self._conn
+        if conn is not None:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(2)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 class _LocalHTTPRuntimePage:
-    """Drives real HTTP requests against the local 127.0.0.1 test server and emits
-    Playwright-compatible response/request lifecycle events."""
+    """Drives real HTTP requests against the local 127.0.0.1 test server, respects
+    Playwright's `wait_until` mode, and aborts/joins subresource fetches cleanly."""
 
     def __init__(self, base_url: str) -> None:
         self._base_url = base_url
@@ -82,6 +149,8 @@ class _LocalHTTPRuntimePage:
         self.url = "about:blank"
         self._html = ""
         self._listeners: dict[str, list[Any]] = {}
+        self._active_fetch: _CancellableHTTPFetch | None = None
+        self._sub_thread: threading.Thread | None = None
 
     def on(self, event: str, fn: Any) -> None:
         self._listeners.setdefault(event, []).append(fn)
@@ -90,20 +159,26 @@ class _LocalHTTPRuntimePage:
         for fn in list(self._listeners.get(event, [])):
             fn(*args)
 
-    def _run_navigation(self, url: str, timeout_ms: int) -> None:
+    def close(self) -> None:
+        if self._active_fetch is not None:
+            self._active_fetch.cancel()
+        if self._sub_thread is not None:
+            self._sub_thread.join(timeout=2.0)
+
+    def _run_navigation(self, url: str, wait_until: str, timeout_ms: int) -> None:
         nav_deadline = time.monotonic() + timeout_ms / 1000.0
-        with urlopen(url, timeout=max(0.1, nav_deadline - time.monotonic())) as resp:
-            status = resp.status
-            headers = {k.lower(): v for k, v in resp.headers.items()}
-            html = resp.read().decode("utf-8")
+        doc_fetch = _CancellableHTTPFetch(url, timeout_sec=max(0.1, nav_deadline - time.monotonic()))
+        status, headers, raw_body = doc_fetch.run()
         self.url = url
-        self._html = html
+        self._html = raw_body.decode("utf-8")
 
         class _Req:
             frame = self.main_frame
 
             def is_navigation_request(self) -> bool:
                 return True
+
+        self_frame = self.main_frame
 
         class _Resp:
             def __init__(self) -> None:
@@ -113,35 +188,43 @@ class _LocalHTTPRuntimePage:
                 self.frame = self_frame
                 self.request = _Req()
 
-        self_frame = self.main_frame
         self._emit("response", _Resp())
 
-        # Fetch the 5-second blocking subresource over real HTTP just as a browser does before `load`.
+        # Respect wait_until faithfully so regressing `load` -> `domcontentloaded` fails parity tests.
+        if wait_until == "domcontentloaded":
+            return
+
         sub_req = object()
         self._emit("request", sub_req)
+        sub_fetch = _CancellableHTTPFetch(f"{self._base_url}/slow.js", timeout_sec=10.0)
+        self._active_fetch = sub_fetch
         done = threading.Event()
         err_holder: list[BaseException] = []
 
         def _fetch_sub() -> None:
             try:
-                with urlopen(f"{self._base_url}/slow.js", timeout=10.0) as sub_resp:
-                    sub_resp.read()
+                sub_fetch.run()
+                self._emit("requestfinished", sub_req)
             except BaseException as exc:
                 err_holder.append(exc)
+                self._emit("requestfailed", sub_req)
             finally:
-                self._emit("requestfinished", sub_req)
                 done.set()
 
         t = threading.Thread(target=_fetch_sub, daemon=True)
+        self._sub_thread = t
         t.start()
         rem = nav_deadline - time.monotonic()
         if rem <= 0 or not done.wait(timeout=rem):
+            sub_fetch.cancel()
+            t.join(timeout=2.0)
             raise TimeoutError(f"Page.goto: Timeout {timeout_ms}ms exceeded.")
+        t.join(timeout=2.0)
         if err_holder:
             raise err_holder[0]
 
     def goto(self, url: str, *, wait_until: str = "load", timeout: int = 25000) -> Any:
-        self._run_navigation(url, timeout)
+        self._run_navigation(url, wait_until, timeout)
         return None
 
     def content(self) -> str:
@@ -161,7 +244,7 @@ class _LocalHTTPRuntimePage:
 
 class _LocalHTTPAsyncPage(_LocalHTTPRuntimePage):
     async def goto(self, url: str, *, wait_until: str = "load", timeout: int = 25000) -> Any:  # type: ignore[override]
-        await asyncio.to_thread(self._run_navigation, url, timeout)
+        await asyncio.to_thread(self._run_navigation, url, wait_until, timeout)
         return None
 
     async def content(self) -> str:  # type: ignore[override]
@@ -189,50 +272,67 @@ class ReadinessE2ETest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        cls.server.stop_event.set()
         cls.server.shutdown()
         cls.server.server_close()
+        cls.server_thread.join(timeout=2.0)
 
     def _run_cdp_sync_scenario(self, load_cap_ms: int) -> tuple[bool, float]:
         url = f"{self.base_url}/slow-page"
-        started = time.monotonic()
-        with urlopen(url, timeout=5.0) as resp:
-            assert resp.status == 200
-            _ = resp.read()
+        status, _, _ = _CancellableHTTPFetch(url, timeout_sec=5.0).run()
+        assert status == 200
+
         tracker = CDPNetworkIdleTracker()
         loaded = threading.Event()
+        sub_fetch = _CancellableHTTPFetch(f"{self.base_url}/slow.js", timeout_sec=10.0)
         tracker.on_request_started("slow-js")
 
         def _fetch_sub() -> None:
-            with urlopen(f"{self.base_url}/slow.js", timeout=10.0) as sub_resp:
-                sub_resp.read()
-            tracker.on_request_finished("slow-js")
-            loaded.set()
+            try:
+                sub_fetch.run()
+                tracker.on_request_finished("slow-js")
+                loaded.set()
+            except Exception:
+                tracker.on_request_finished("slow-js")
 
-        threading.Thread(target=_fetch_sub, daemon=True).start()
-        hard_deadline = started + 15.0
-        capped = wait_for_cdp_readiness_sync(
-            hard_deadline=hard_deadline,
-            timeout_sec=15.0,
-            is_loaded=loaded.is_set,
-            drain_step=lambda step: loaded.wait(timeout=step) if not loaded.is_set() else time.sleep(step),
-            network_tracker=tracker,
-            load_cap_ms=load_cap_ms,
-        )
-        return capped, time.monotonic() - started
+        started = time.monotonic()
+        sub_thread = threading.Thread(target=_fetch_sub, daemon=True)
+        sub_thread.start()
+        try:
+            hard_deadline = started + 15.0
+            capped = wait_for_cdp_readiness_sync(
+                hard_deadline=hard_deadline,
+                timeout_sec=15.0,
+                is_loaded=loaded.is_set,
+                drain_step=lambda step: loaded.wait(timeout=step) if not loaded.is_set() else time.sleep(step),
+                network_tracker=tracker,
+                load_cap_ms=load_cap_ms,
+            )
+            elapsed = time.monotonic() - started
+            return capped, elapsed
+        finally:
+            sub_fetch.cancel()
+            sub_thread.join(timeout=2.0)
 
     async def _run_cdp_async_scenario(self, load_cap_ms: int) -> tuple[bool, float]:
         url = f"{self.base_url}/slow-page"
-        started = time.monotonic()
-        await asyncio.to_thread(lambda: urlopen(url, timeout=5.0).read())
+        status, _, _ = await asyncio.to_thread(_CancellableHTTPFetch(url, timeout_sec=5.0).run)
+        assert status == 200
+
         tracker = CDPNetworkIdleTracker()
         load_ev = asyncio.Event()
+        sub_fetch = _CancellableHTTPFetch(f"{self.base_url}/slow.js", timeout_sec=10.0)
         tracker.on_request_started("slow-js")
 
         async def _fetch_sub() -> None:
-            await asyncio.to_thread(lambda: urlopen(f"{self.base_url}/slow.js", timeout=10.0).read())
-            tracker.on_request_finished("slow-js")
-            load_ev.set()
+            try:
+                await asyncio.to_thread(sub_fetch.run)
+                tracker.on_request_finished("slow-js")
+                load_ev.set()
+            except Exception:
+                tracker.on_request_finished("slow-js")
 
+        started = time.monotonic()
         sub_task = asyncio.create_task(_fetch_sub())
         hard_deadline = started + 15.0
 
@@ -254,9 +354,12 @@ class ReadinessE2ETest(unittest.TestCase):
                 network_tracker=tracker,
                 load_cap_ms=load_cap_ms,
             )
-            return capped, time.monotonic() - started
+            elapsed = time.monotonic() - started
+            return capped, elapsed
         finally:
+            sub_fetch.cancel()
             sub_task.cancel()
+            await asyncio.gather(sub_task, return_exceptions=True)
 
     def test_five_second_slow_resource_parity_uncapped_and_capped(self) -> None:
         """Runs Playwright sync/async and CDP sync/async in parallel against the real
@@ -273,47 +376,65 @@ class ReadinessE2ETest(unittest.TestCase):
                 errors.append(exc)
 
         def _pw_sync(load_cap_ms: int) -> tuple[bool, float]:
-            t0 = time.monotonic()
-            res = navigate_and_capture_playwright_sync(
-                _LocalHTTPRuntimePage(self.base_url),
-                ScrapeRequest(url=page_url, timeout_ms=15_000),
-                load_cap_ms=load_cap_ms,
-                max_challenge_settle_sec=0.0,
-            )
-            self.assertEqual(res.http_status, 200)
-            self.assertIn("Readiness Parity Article", res.html)
-            return res.load_capped, time.monotonic() - t0
-
-        def _pw_async(load_cap_ms: int) -> tuple[bool, float]:
-            t0 = time.monotonic()
-            res = asyncio.run(
-                navigate_and_capture_playwright_async(
-                    _LocalHTTPAsyncPage(self.base_url),
+            page = _LocalHTTPRuntimePage(self.base_url)
+            try:
+                t0 = time.monotonic()
+                res = navigate_and_capture_playwright_sync(
+                    page,
                     ScrapeRequest(url=page_url, timeout_ms=15_000),
                     load_cap_ms=load_cap_ms,
                     max_challenge_settle_sec=0.0,
                 )
-            )
-            self.assertEqual(res.http_status, 200)
-            self.assertIn("Readiness Parity Article", res.html)
-            return res.load_capped, time.monotonic() - t0
+                elapsed = time.monotonic() - t0
+                self.assertEqual(res.http_status, 200)
+                self.assertIn("Readiness Parity Article", res.html)
+                return res.load_capped, elapsed
+            finally:
+                page.close()
+
+        def _pw_async(load_cap_ms: int) -> tuple[bool, float]:
+            page = _LocalHTTPAsyncPage(self.base_url)
+            try:
+                t0 = time.monotonic()
+                res = asyncio.run(
+                    navigate_and_capture_playwright_async(
+                        page,
+                        ScrapeRequest(url=page_url, timeout_ms=15_000),
+                        load_cap_ms=load_cap_ms,
+                        max_challenge_settle_sec=0.0,
+                    )
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(res.http_status, 200)
+                self.assertIn("Readiness Parity Article", res.html)
+                return res.load_capped, elapsed
+            finally:
+                page.close()
+
+        def _cdp_async(load_cap_ms: int) -> tuple[bool, float]:
+            # Verify asyncio.run() itself returns promptly on capped runs (no leaked thread blocking loop teardown).
+            wall_t0 = time.monotonic()
+            capped, elapsed = asyncio.run(self._run_cdp_async_scenario(load_cap_ms))
+            wall_elapsed = time.monotonic() - wall_t0
+            if load_cap_ms < int(SLOW_SUBRESOURCE_SEC * 1000):
+                self.assertLess(wall_elapsed, 2.5, msg=f"capped asyncio.run teardown leaked slow request: {wall_elapsed:.3f}s")
+            return capped, elapsed
 
         threads = [
-            # Uncapped (7000ms > 5000ms resource): must wait for 5s resource + 500ms quiet settle.
             threading.Thread(target=_record, args=("pw_sync_uncapped", lambda: _pw_sync(7_000))),
             threading.Thread(target=_record, args=("pw_async_uncapped", lambda: _pw_async(7_000))),
             threading.Thread(target=_record, args=("cdp_sync_uncapped", lambda: self._run_cdp_sync_scenario(7_000))),
-            threading.Thread(target=_record, args=("cdp_async_uncapped", lambda: asyncio.run(self._run_cdp_async_scenario(7_000)))),
-            # Capped (1200ms < 5000ms resource): must cap at ~1.2s, rescue doc, skip settle, load_capped=True.
+            threading.Thread(target=_record, args=("cdp_async_uncapped", lambda: _cdp_async(7_000))),
             threading.Thread(target=_record, args=("pw_sync_capped", lambda: _pw_sync(1_200))),
             threading.Thread(target=_record, args=("pw_async_capped", lambda: _pw_async(1_200))),
             threading.Thread(target=_record, args=("cdp_sync_capped", lambda: self._run_cdp_sync_scenario(1_200))),
-            threading.Thread(target=_record, args=("cdp_async_capped", lambda: asyncio.run(self._run_cdp_async_scenario(1_200)))),
+            threading.Thread(target=_record, args=("cdp_async_capped", lambda: _cdp_async(1_200))),
         ]
         for t in threads:
             t.start()
         for t in threads:
             t.join(timeout=15.0)
+            self.assertFalse(t.is_alive(), msg="E2E worker thread still alive after join")
 
         if errors:
             raise errors[0]
@@ -325,7 +446,6 @@ class ReadinessE2ETest(unittest.TestCase):
             self.assertGreaterEqual(elapsed, min_uncapped, msg=f"{key} finished too early: {elapsed:.3f}s")
             self.assertLess(elapsed, SLOW_SUBRESOURCE_SEC + 2.0, msg=f"{key} overran settle window: {elapsed:.3f}s")
 
-        # Cross-engine parity: all 4 uncapped runtimes must agree closely on elapsed readiness time.
         uncapped_times = [
             results[k][1] for k in ("pw_sync_uncapped", "pw_async_uncapped", "cdp_sync_uncapped", "cdp_async_uncapped")
         ]

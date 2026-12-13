@@ -1,8 +1,8 @@
 package adapter
 
 import (
-	"bufio"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,168 +12,206 @@ import (
 )
 
 // forbiddenWaitPattern catches adapter-local sleeps, waits, and readiness overrides
-// outside adapters/_shared/. Every legitimate exception must be explicitly listed
-// in allowedReadinessExceptions with a concise justification.
+// outside adapters/_shared/ — including multiline calls, aliased sleep imports/calls,
+// and direct wait_for_load_state / waitForLoadState invocations.
 var forbiddenWaitPattern = regexp.MustCompile(
-	`time\.sleep\(|asyncio\.sleep\(|wait_for_timeout\(|waitForTimeout\(|setTimeout\(|max_wait|wait_until|waitUntil|networkidle|network_idle|delay_before_return_html|sb\.cdp\.sleep\(|sb\.cdp\.page\.wait\(`,
+	`(?s)(?:from\s+(?:time|asyncio)\s+import\b[^\n]*\bsleep\b|\b(?:time|asyncio)\s*\.\s*sleep\s*\(|\bsleep\s*\(|wait_for_timeout\s*\(|waitForTimeout\s*\(|setTimeout\s*\(|wait_for_load_state\s*\(|waitForLoadState\s*\(|\bmax_wait\b|\bwait_until\b|\bwaitUntil\b|networkidle|\bnetwork_idle\b|\bdelay_before_return_html\b|sb\s*\.\s*cdp\s*\.\s*sleep\s*\(|sb\s*\.\s*cdp\s*\.\s*page\s*\.\s*wait\s*\()`,
 )
 
 type allowRule struct {
-	substring string
+	// exactLine must match the ENTIRE trimmed source line (preventing smuggled extra
+	// calls on the same line or multiline bypasses).
+	exactLine string
 	reason    string
 }
 
-// allowedReadinessExceptions enumerates the exact documented code lines permitted
+// allowedReadinessExceptions enumerates the exact single-line statements permitted
 // to match forbiddenWaitPattern outside adapters/_shared/. Any unlisted sleep,
-// fixed wait, or readiness override fails CI immediately.
+// multiline wait, aliased sleep import, or readiness override fails CI immediately.
 var allowedReadinessExceptions = map[string][]allowRule{
 	"botasaurus/app.py": {
-		{substring: "time.sleep(sleep_s)", reason: "bounded navigation-retry or CHALLENGE_SETTLE_MAX_SEC poll step"},
-		{substring: "drain_step=lambda step: time.sleep(step)", reason: "shared wait_for_cdp_readiness_sync drain callback"},
+		{exactLine: "time.sleep(sleep_s)", reason: "bounded navigation-retry or CHALLENGE_SETTLE_MAX_SEC poll step"},
+		{exactLine: "drain_step=lambda step: time.sleep(step),", reason: "shared wait_for_cdp_readiness_sync drain callback"},
 	},
 	"camoufox/app.py": {
-		{substring: "time.sleep(0.5)", reason: "conditional proxy GeoIP lookup retry backoff (up to 3 tries)"},
+		{exactLine: "time.sleep(0.5)", reason: "conditional proxy GeoIP lookup retry backoff (up to 3 tries)"},
 	},
 	"chrome-cdp/app.py": {
-		{substring: "time.sleep(0.1)", reason: "browser startup CDP port poll or process-group reap"},
+		{exactLine: "time.sleep(0.1)", reason: "browser startup CDP port poll or process-group reap"},
 	},
 	"clearcote/app.py": {
-		{substring: "time.sleep(0.5)", reason: "conditional proxy GeoIP lookup retry backoff (up to 3 tries)"},
+		{exactLine: "time.sleep(0.5)", reason: "conditional proxy GeoIP lookup retry backoff (up to 3 tries)"},
 	},
 	"cloakbrowser/app.py": {
-		{substring: "time.sleep(0.5)", reason: "conditional proxy GeoIP lookup retry backoff (up to 3 tries)"},
+		{exactLine: "time.sleep(0.5)", reason: "conditional proxy GeoIP lookup retry backoff (up to 3 tries)"},
 	},
 	"crawl4ai/app.py": {
-		{substring: `await page.wait_for_load_state("networkidle", timeout=settle_ms)`, reason: "fallback settle bounded by compute_settle_timeout_ms when request listeners are absent"},
-		{substring: "await page.wait_for_timeout(step_ms)", reason: "CHALLENGE_SETTLE_MAX_SEC 1s challenge poll step"},
-		{substring: "await asyncio.sleep(step_ms / 1000.0)", reason: "CHALLENGE_SETTLE_MAX_SEC 1s challenge poll fallback"},
-		{substring: `wait_until="domcontentloaded"`, reason: "Crawl4AI hands off to _after_goto which runs shared LOAD_CAP_MS load + settle"},
-		{substring: "delay_before_return_html=0.0", reason: "explicitly disables Crawl4AI default fixed post-load delay"},
+		{exactLine: `await page.wait_for_load_state("load", timeout=load_budget_ms)`, reason: "Crawl4AI _after_goto shared LOAD_CAP_MS load wait"},
+		{exactLine: `await page.wait_for_load_state("networkidle", timeout=settle_ms)`, reason: "fallback settle bounded by compute_settle_timeout_ms when request listeners are absent"},
+		{exactLine: "await page.wait_for_timeout(step_ms)", reason: "CHALLENGE_SETTLE_MAX_SEC 1s challenge poll step"},
+		{exactLine: "await asyncio.sleep(step_ms / 1000.0)", reason: "CHALLENGE_SETTLE_MAX_SEC 1s challenge poll fallback"},
+		{exactLine: `await page.wait_for_load_state("load", timeout=min(3000, load_rem))`, reason: "CHALLENGE_SETTLE_MAX_SEC post-navigation load wait"},
+		{exactLine: `wait_until="domcontentloaded",`, reason: "Crawl4AI hands off to _after_goto which runs shared LOAD_CAP_MS load + settle"},
+		{exactLine: "delay_before_return_html=0.0,", reason: "explicitly disables Crawl4AI default fixed post-load delay"},
 	},
 	"crawlee-js/app.mjs": {
-		{substring: `gotoOptions.waitUntil = "load"`, reason: "aligns Crawlee goto wait condition with shared load policy"},
+		{exactLine: `gotoOptions.waitUntil = "load";`, reason: "aligns Crawlee goto wait condition with shared load policy"},
 	},
 	"firecrawl/app.mjs": {
-		{substring: "const timer = setTimeout(() => controller.abort(), timeoutMs)", reason: "HTTP request AbortController timeout"},
-		{substring: "const timer = setTimeout(() => controller.abort(), cleanupBarrierTimeoutMs)", reason: "cleanup barrier AbortController timeout"},
+		{exactLine: "const timer = setTimeout(() => controller.abort(), timeoutMs);", reason: "HTTP request AbortController timeout"},
+		{exactLine: "const timer = setTimeout(() => controller.abort(), cleanupBarrierTimeoutMs);", reason: "cleanup barrier AbortController timeout"},
+	},
+	"firecrawl/proxy_gateway.mjs": {
+		{exactLine: "deadlineTimer = setTimeout(() => {", reason: "upstream proxy CONNECT handshake hard deadline"},
+		{exactLine: "await new Promise((resolve) => setTimeout(resolve, remaining));", reason: "session teardown tunnel drain timer"},
 	},
 	"invisible-playwright/app.py": {
-		{substring: "time.sleep(0.5)", reason: "conditional proxy GeoIP lookup retry backoff (up to 3 tries)"},
+		{exactLine: "time.sleep(0.5)", reason: "conditional proxy GeoIP lookup retry backoff (up to 3 tries)"},
 	},
 	"lightpanda/app.mjs": {
-		{substring: "await new Promise((r) => setTimeout(r, 75))", reason: "browser startup CDP port readiness poll"},
-		{substring: "timer = setTimeout(() => {", reason: "withTimeout hard-deadline race wrapper"},
-		{substring: `waitUntil: "load"`, reason: "aligns Puppeteer goto wait condition with shared load policy"},
-		{substring: "await new Promise((r) => setTimeout(r, stepMs))", reason: "CHALLENGE_SETTLE_MAX_MS 1s challenge poll step"},
-		{substring: "const t = setTimeout(() => {", reason: "child process SIGKILL teardown grace timer"},
+		{exactLine: "await new Promise((r) => setTimeout(r, 75));", reason: "browser startup CDP port readiness poll"},
+		{exactLine: "timer = setTimeout(() => {", reason: "withTimeout hard-deadline race wrapper"},
+		{exactLine: `waitUntil: "load",`, reason: "aligns Puppeteer goto wait condition with shared load policy"},
+		{exactLine: "await new Promise((r) => setTimeout(r, stepMs));", reason: "CHALLENGE_SETTLE_MAX_MS 1s challenge poll step"},
+		{exactLine: "const t = setTimeout(() => {", reason: "child process SIGKILL teardown grace timer"},
 	},
 	"obscura/app.py": {
-		{substring: "time.sleep(0.05)", reason: "browser startup CDP port readiness poll"},
-		{substring: "time.sleep(0.1)", reason: "process-group SIGKILL reap pause"},
-		{substring: "network_idle_fired", reason: "tracks Obscura Page.lifecycleEvent(networkIdle) for shared wait_for_cdp_readiness_sync"},
-		{substring: "is_network_idle=_is_obscura_idle", reason: "passes idle predicate into shared wait_for_cdp_readiness_sync"},
+		{exactLine: "time.sleep(0.05)", reason: "browser startup CDP port readiness poll"},
+		{exactLine: "time.sleep(0.1)", reason: "process-group SIGKILL reap pause"},
 	},
 	"scrapling/app.py": {
-		{substring: `"network_idle": False`, reason: "explicitly disables Scrapling unbounded network_idle wait"},
+		{exactLine: `"network_idle": False,`, reason: "explicitly disables Scrapling unbounded network_idle wait"},
 	},
 	"seleniumbase/app.py": {
-		{substring: "sb.cdp.sleep(sleep_s)", reason: "bounded navigation-retry wait"},
-		{substring: "sb.cdp.sleep(min(0.25, rem))", reason: "bounded HTML fallback retry wait"},
-		{substring: "loop.run_until_complete(asyncio.sleep(step))", reason: "pumps CDP asyncio loop inside shared wait_for_cdp_readiness_sync"},
-		{substring: "sb.cdp.sleep(step)", reason: "shared drain fallback or CHALLENGE_SETTLE_MAX_SEC poll step"},
+		{exactLine: "sb.cdp.sleep(sleep_s)", reason: "bounded navigation-retry wait"},
+		{exactLine: "sb.cdp.sleep(min(0.25, rem))", reason: "bounded HTML fallback retry wait"},
+		{exactLine: "loop.run_until_complete(asyncio.sleep(step))", reason: "pumps CDP asyncio loop inside shared wait_for_cdp_readiness_sync"},
+		{exactLine: "sb.cdp.sleep(step)", reason: "shared drain fallback or CHALLENGE_SETTLE_MAX_SEC poll step"},
 	},
 	"zendriver/app.py": {
-		{substring: "await asyncio.sleep(sleep_s)", reason: "bounded navigation-retry or CHALLENGE_SETTLE_MAX_SEC poll step"},
-		{substring: "await asyncio.sleep(step)", reason: "shared wait_for_cdp_readiness_async settle step"},
+		{exactLine: "await asyncio.sleep(sleep_s)", reason: "bounded navigation-retry or CHALLENGE_SETTLE_MAX_SEC poll step"},
+		{exactLine: "await asyncio.sleep(step)", reason: "shared wait_for_cdp_readiness_async settle step"},
 	},
 }
 
-func isCommentLine(trimmed string, isPython bool) bool {
-	if trimmed == "" {
-		return true
+var jsBlockCommentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)
+
+func stripSourceComments(src string, isPython bool) string {
+	if !isPython {
+		// Replace block comments with equivalent newlines to preserve line numbers.
+		src = jsBlockCommentRe.ReplaceAllStringFunc(src, func(m string) string {
+			return strings.Repeat("\n", strings.Count(m, "\n"))
+		})
 	}
-	if isPython {
-		return strings.HasPrefix(trimmed, "#")
+	lines := strings.Split(src, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if isPython {
+			if strings.HasPrefix(trimmed, "#") {
+				lines[i] = ""
+			}
+		} else {
+			if strings.HasPrefix(trimmed, "//") {
+				lines[i] = ""
+			}
+		}
 	}
-	return strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "/*")
+	return strings.Join(lines, "\n")
+}
+
+func isAdapterTestFile(name string) bool {
+	return strings.HasPrefix(name, "test_") ||
+		strings.HasSuffix(name, "_test.py") ||
+		strings.HasSuffix(name, ".test.mjs") ||
+		strings.HasSuffix(name, ".test.js")
 }
 
 func TestAdapterReadinessPolicyGuard(t *testing.T) {
 	root := repoRoot(t)
 	adaptersDir := filepath.Join(root, "adapters")
 
-	entries, err := os.ReadDir(adaptersDir)
-	if err != nil {
-		t.Fatalf("read adapters dir: %v", err)
-	}
-
 	usedRules := map[string]map[string]bool{}
 	for rel, rules := range allowedReadinessExceptions {
 		usedRules[rel] = map[string]bool{}
 		for _, r := range rules {
-			usedRules[rel][r.substring] = false
+			usedRules[rel][r.exactLine] = false
 		}
 	}
 
-	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == "_shared" {
-			continue
+	err := filepath.WalkDir(adaptersDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		for _, name := range []string{"app.py", "app.mjs"} {
-			fullPath := filepath.Join(adaptersDir, entry.Name(), name)
-			f, err := os.Open(fullPath)
-			if err != nil {
-				if os.IsNotExist(err) {
-					continue
-				}
-				t.Fatalf("open %s: %v", fullPath, err)
+		if d.IsDir() {
+			name := d.Name()
+			if name == "_shared" || name == "node_modules" || name == "__pycache__" || name == "target" {
+				return filepath.SkipDir
 			}
-			rel := entry.Name() + "/" + name
-			isPy := strings.HasSuffix(name, ".py")
-			rules := allowedReadinessExceptions[rel]
+			return nil
+		}
+		name := d.Name()
+		isPy := strings.HasSuffix(name, ".py")
+		isJS := strings.HasSuffix(name, ".mjs") || strings.HasSuffix(name, ".js")
+		if (!isPy && !isJS) || isAdapterTestFile(name) {
+			return nil
+		}
 
-			scanner := bufio.NewScanner(f)
-			lineNo := 0
-			for scanner.Scan() {
-				lineNo++
-				line := scanner.Text()
-				trimmed := strings.TrimSpace(line)
-				if isCommentLine(trimmed, isPy) {
-					continue
-				}
-				if !forbiddenWaitPattern.MatchString(line) {
-					continue
-				}
-				matched := false
-				for _, rule := range rules {
-					if strings.Contains(line, rule.substring) {
-						matched = true
-						usedRules[rel][rule.substring] = true
-						break
-					}
-				}
-				if !matched {
-					t.Errorf(
-						"%s:%d contains disallowed adapter-local wait/sleep/readiness pattern: %q\n"+
-							"Use the shared readiness policy in adapters/_shared/py_runtime.py or node_runtime.mjs (or document a justified exception in readiness_policy_test.go).",
-						rel, lineNo, trimmed,
-					)
-				}
-			}
-			if scanErr := scanner.Err(); scanErr != nil {
-				_ = f.Close()
-				t.Fatalf("scan %s: %v", fullPath, scanErr)
-			}
-			_ = f.Close()
+		rel, relErr := filepath.Rel(adaptersDir, path)
+		if relErr != nil {
+			return relErr
 		}
+		rel = filepath.ToSlash(rel)
+
+		rawBytes, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		cleaned := stripSourceComments(string(rawBytes), isPy)
+		lines := strings.Split(cleaned, "\n")
+		rules := allowedReadinessExceptions[rel]
+
+		matches := forbiddenWaitPattern.FindAllStringIndex(cleaned, -1)
+		for _, loc := range matches {
+			matchedText := cleaned[loc[0]:loc[1]]
+			startLine := strings.Count(cleaned[:loc[0]], "\n") + 1
+			if strings.Contains(matchedText, "\n") {
+				t.Errorf(
+					"%s:%d contains disallowed multiline wait/sleep/readiness pattern: %q\n"+
+						"Use the shared readiness policy in adapters/_shared/py_runtime.py or node_runtime.mjs.",
+					rel, startLine, strings.TrimSpace(matchedText),
+				)
+				continue
+			}
+
+			trimmedLine := strings.TrimSpace(lines[startLine-1])
+			allowed := false
+			for _, rule := range rules {
+				if trimmedLine == rule.exactLine {
+					allowed = true
+					usedRules[rel][rule.exactLine] = true
+					break
+				}
+			}
+			if !allowed {
+				t.Errorf(
+					"%s:%d contains disallowed adapter-local wait/sleep/readiness pattern: %q\n"+
+						"Use the shared readiness policy in adapters/_shared/py_runtime.py or node_runtime.mjs (or document an exact-line exception in readiness_policy_test.go).",
+					rel, startLine, trimmedLine,
+				)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk adapters dir: %v", err)
 	}
 
 	// Ensure no stale entries linger in allowedReadinessExceptions.
 	var stale []string
 	for rel, m := range usedRules {
-		for sub, used := range m {
+		for exact, used := range m {
 			if !used {
-				stale = append(stale, rel+": "+sub)
+				stale = append(stale, rel+": "+exact)
 			}
 		}
 	}
@@ -182,6 +220,10 @@ func TestAdapterReadinessPolicyGuard(t *testing.T) {
 		t.Errorf("stale allowlist entry in allowedReadinessExceptions (remove it): %s", s)
 	}
 }
+
+var sharedReadinessCallRe = regexp.MustCompile(
+	`\b(?:navigate_and_capture_playwright_sync|navigate_and_capture_playwright_async|wait_for_cdp_readiness_sync|wait_for_cdp_readiness_async|navigateAndCapturePlaywright|waitForNetworkQuiet)\s*\(`,
+)
 
 func TestBrowserAdaptersUseSharedReadinessPolicy(t *testing.T) {
 	root := repoRoot(t)
@@ -194,24 +236,17 @@ func TestBrowserAdaptersUseSharedReadinessPolicy(t *testing.T) {
 		t.Fatalf("parse contenders.json: %v", err)
 	}
 
-	sharedTokens := []string{
-		"navigate_and_capture_playwright_sync",
-		"navigate_and_capture_playwright_async",
-		"wait_for_cdp_readiness_sync",
-		"wait_for_cdp_readiness_async",
-		"navigateAndCapturePlaywright",
-		"waitForNetworkQuiet",
-	}
-
 	for _, c := range contenders {
 		if c.Kind != "browser" || c.Slug == "firecrawl" {
 			continue
 		}
 		var srcPath string
+		var isPy bool
 		for _, candidate := range []string{"app.py", "app.mjs"} {
 			p := filepath.Join(root, "adapters", c.Slug, candidate)
 			if _, statErr := os.Stat(p); statErr == nil {
 				srcPath = p
+				isPy = strings.HasSuffix(candidate, ".py")
 				break
 			}
 		}
@@ -222,16 +257,9 @@ func TestBrowserAdaptersUseSharedReadinessPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", srcPath, err)
 		}
-		src := string(raw)
-		usesShared := false
-		for _, tok := range sharedTokens {
-			if strings.Contains(src, tok) {
-				usesShared = true
-				break
-			}
-		}
-		if !usesShared {
-			t.Errorf("browser adapter %q (%s) must use the shared readiness policy from _shared", c.Slug, srcPath)
+		cleaned := stripSourceComments(string(raw), isPy)
+		if !sharedReadinessCallRe.MatchString(cleaned) {
+			t.Errorf("browser adapter %q (%s) must invoke a shared readiness helper from _shared (not merely import it)", c.Slug, srcPath)
 		}
 	}
 
@@ -240,12 +268,12 @@ func TestBrowserAdaptersUseSharedReadinessPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read crawl4ai/app.py: %v", err)
 	}
-	c4aSrc := string(c4aBytes)
-	if !strings.Contains(c4aSrc, "delay_before_return_html=0.0") {
+	c4aCleaned := stripSourceComments(string(c4aBytes), true)
+	if !strings.Contains(c4aCleaned, "delay_before_return_html=0.0") {
 		t.Errorf("crawl4ai/app.py must set delay_before_return_html=0.0")
 	}
-	if !strings.Contains(c4aSrc, "run_scrape_in_subprocess") {
-		t.Errorf("crawl4ai/app.py must run scrapes via run_scrape_in_subprocess for lifecycle parity")
+	if !strings.Contains(c4aCleaned, "run_scrape_in_subprocess(") {
+		t.Errorf("crawl4ai/app.py must invoke run_scrape_in_subprocess for lifecycle parity")
 	}
 
 	// Verify wreq default timeout is aligned at 60_000 ms.
