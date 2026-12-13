@@ -85,6 +85,9 @@ async function scrape(req) {
       });
     },
     async failedRequestHandler(ctx, error) {
+      // Snapshot load state synchronously before any await so a late `load` event
+      // arriving during partial DOM extraction cannot clear load_capped.
+      const wasLoadFired = loadFired;
       // In Crawlee 4.0.0, `ctx.response` is a throwing getter when navigation fails
       // before returning a response. Access `page` and `response` defensively so
       // tracker-based partial recovery and original error propagation never crash.
@@ -115,7 +118,7 @@ async function scrape(req) {
               initialResponse: resp,
               tracker,
               deadlineMs,
-              loadCapped: !loadFired,
+              loadCapped: !wasLoadFired,
             });
             return;
           } catch {

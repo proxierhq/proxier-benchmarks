@@ -1153,8 +1153,22 @@ export function isNavigationInFlightError(err) {
 
 export function isTimeoutError(err) {
   const name = String(err?.name || "").toLowerCase();
-  const msg = String(err?.message || err || "").toLowerCase();
-  return name.includes("timeout") || msg.includes("timeout") || msg.includes("timed out");
+  if (name.includes("timeout")) {
+    return true;
+  }
+  const code = String(err?.code || "").toLowerCase();
+  if (code === "etimedout") {
+    return true;
+  }
+  const rawMsg = String(err?.message || err || "");
+  // Strip http(s):// URLs before inspecting timeout phrases so target paths like
+  // https://example.com/timeout-guide never trigger timeout recovery on non-timeout errors.
+  const sanitized = rawMsg.replace(/https?:\/\/[^\s"'<>)]+/gi, " ").toLowerCase();
+  return (
+    sanitized.includes("timed out") ||
+    sanitized.includes("etimedout") ||
+    /\btimeout\b/.test(sanitized)
+  );
 }
 
 export function looksLikeChallenge(httpStatus, headers, title, htmlText, renderedText = null) {

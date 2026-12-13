@@ -398,4 +398,112 @@ test("lightpanda enforces LOAD_CAP_MS, runs post-load settle, and classifies loa
     () => scrape3({ url: "https://example.com/old", timeout_ms: 5000 }),
     /Navigation timeout exceeded/,
   );
+
+  // 4. Late `load` firing during partial DOM extraction after goto timeout must NOT clear load_capped.
+  let lateSettleRan = false;
+  const child4 = makeFakeChild();
+  const scrape4 = createLightpandaScrapeFn({
+    spawnImpl: () => child4,
+    pickFreePortImpl: async () => 19991,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => {
+          const emitter = new EventEmitter();
+          const mainFrame = {};
+          return {
+            mainFrame: () => mainFrame,
+            on: (ev, fn) => emitter.on(ev, fn),
+            goto: async (url) => {
+              emitter.emit("response", {
+                status: () => 200,
+                headers: () => ({ "content-type": "text/html" }),
+                url: () => url,
+                frame: () => mainFrame,
+                request: () => ({ isNavigationRequest: () => true }),
+              });
+              const reqObj = { id: "late-1" };
+              emitter.emit("request", reqObj);
+              setTimeout(() => {
+                lateSettleRan = true;
+                emitter.emit("requestfinished", reqObj);
+              }, 250);
+              const err = new Error("Navigation timeout exceeded");
+              err.name = "TimeoutError";
+              throw err;
+            },
+            content: async () => {
+              // Emit late `load` while safePageContent is awaiting!
+              emitter.emit("load");
+              return "<html><body>" + "x".repeat(250) + "</body></html>";
+            },
+            evaluate: async () => ({
+              html: "<html><head><title>LateLoad</title></head><body><main>Committed partial Lightpanda page content with enough text.</main></body></html>",
+              innerText: "Committed partial Lightpanda page content with enough text.",
+              title: "LateLoad",
+              url: "https://example.com/late-load",
+            }),
+            title: async () => "LateLoad",
+            url: () => "https://example.com/late-load",
+          };
+        },
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  const res4 = await scrape4({ url: "https://example.com/late-load", timeout_ms: 5000 });
+  assert.equal(res4.http_status, 200);
+  assert.equal(res4.load_capped, true, "late load event during partial capture must not clear load_capped");
+  assert.equal(lateSettleRan, false, "settle must stay skipped when load fired after timeout");
+
+  // 5. Non-timeout navigation error containing /timeout-guide in the URL must NOT be rescued.
+  const { isTimeoutError } = await import("../_shared/node_runtime.mjs");
+  assert.equal(
+    isTimeoutError(new Error('net::ERR_ABORTED at "https://example.com/timeout-guide"')),
+    false,
+  );
+  assert.equal(
+    isTimeoutError(new Error("Page.goto: Timeout 25000ms exceeded.")),
+    true,
+  );
+
+  const child5 = makeFakeChild();
+  const scrape5 = createLightpandaScrapeFn({
+    spawnImpl: () => child5,
+    pickFreePortImpl: async () => 19990,
+    waitForPortImpl: async () => {},
+    connectImpl: async () => ({
+      createBrowserContext: async () => ({
+        newPage: async () => {
+          const emitter = new EventEmitter();
+          const mainFrame = {};
+          return {
+            mainFrame: () => mainFrame,
+            on: (ev, fn) => emitter.on(ev, fn),
+            goto: async (url) => {
+              emitter.emit("response", {
+                status: () => 200,
+                headers: () => ({ "content-type": "text/html" }),
+                url: () => url,
+                frame: () => mainFrame,
+                request: () => ({ isNavigationRequest: () => true }),
+              });
+              throw new Error(`net::ERR_ABORTED navigating to ${url}`);
+            },
+            content: async () => "<html><body>" + "x".repeat(250) + "</body></html>",
+            url: () => "https://example.com/timeout-guide",
+          };
+        },
+      }),
+      disconnect: async () => {},
+    }),
+    deadlineGraceMs: 200,
+  });
+
+  await assert.rejects(
+    () => scrape5({ url: "https://example.com/timeout-guide", timeout_ms: 5000 }),
+    /ERR_ABORTED/,
+  );
 });

@@ -183,6 +183,9 @@ export function createLightpandaScrapeFn({
           timeout: gotoBudget,
         });
       } catch (err) {
+        // Snapshot load state synchronously before awaiting partial DOM so a late
+        // `load` event cannot clear load_capped or re-enable network settling.
+        const wasLoadFired = loadFired;
         if (!isTimeoutError(err) || timedOut) {
           throw err;
         }
@@ -196,7 +199,7 @@ export function createLightpandaScrapeFn({
         if (!hasCommittedDocument(tracker.status, curUrl, partial)) {
           throw err;
         }
-        loadCapped = !loadFired;
+        loadCapped = !wasLoadFired;
       }
       if (timedOut) {
         throw new Error(`lightpanda scrape exceeded timeout_ms=${timeoutMs}`);
