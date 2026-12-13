@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import {
   CHALLENGE_SETTLE_MAX_MS,
   DEFAULT_VISIBLE_TEXT_CHARS,
+  LOAD_CAP_MS,
   NetworkIdleTracker,
   SETTLE_CAP_MS,
   SETTLE_QUIET_MS,
@@ -102,6 +103,7 @@ export function createLightpandaScrapeFn({
   waitForPortImpl = waitForPort,
   connectImpl = defaultConnect,
   deadlineGraceMs = 2000,
+  loadCapMs = LOAD_CAP_MS,
 } = {}) {
   return async function scrape(req) {
     const port = await pickFreePortImpl();
@@ -173,7 +175,7 @@ export function createLightpandaScrapeFn({
       }
       let response = null;
       let loadCapped = false;
-      const gotoBudget = computeLoadTimeoutMs(deadline, timeoutMs);
+      const gotoBudget = computeLoadTimeoutMs(deadline, timeoutMs, loadCapMs);
       if (gotoBudget <= 0) {
         throw new Error(`lightpanda scrape exceeded timeout_ms=${timeoutMs}`);
       }
