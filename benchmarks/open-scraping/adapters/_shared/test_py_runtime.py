@@ -4352,6 +4352,183 @@ if __name__ == "__main__":
         self.assertTrue(res_async.load_capped)
         self.assertLessEqual(p_async.seen_goto_timeout, LOAD_CAP_MS)
 
+    def test_readiness_policy_codex_regressions_probe_cap_inflight_settle_and_redirect_stall(self) -> None:
+        import asyncio
+        import time
+
+        from _shared.py_runtime import (
+            CDPNetworkIdleTracker,
+            ScrapeRequest,
+            navigate_and_capture_playwright_async,
+            navigate_and_capture_playwright_sync,
+            wait_for_cdp_readiness_async,
+            wait_for_cdp_readiness_sync,
+        )
+
+        # 1. Slow ready-state probes must respect load_deadline and reject post-cap "complete".
+        t0 = time.monotonic()
+        sync_probe_budget: list[float] = []
+
+        def _sync_probe(rem_sec: float) -> str:
+            sync_probe_budget.append(rem_sec)
+            time.sleep(0.05)
+            return "complete"
+
+        sync_capped = wait_for_cdp_readiness_sync(
+            hard_deadline=t0 + 0.08,
+            timeout_sec=1.0,
+            is_loaded=lambda: False,
+            drain_step=lambda step: time.sleep(step),
+            eval_ready_state=_sync_probe,
+            load_cap_ms=25,
+            poll_step_sec=0.01,
+            ready_state_interval_sec=0.0,
+        )
+        self.assertTrue(sync_capped)
+        self.assertTrue(sync_probe_budget and sync_probe_budget[0] <= 0.03)
+
+        async def _check_async_probe() -> tuple[bool, float]:
+            at0 = time.monotonic()
+
+            async def _slow_async_probe(_rem: float) -> str:
+                await asyncio.sleep(0.15)
+                return "complete"
+
+            capped = await wait_for_cdp_readiness_async(
+                hard_deadline=at0 + 0.08,
+                timeout_sec=1.0,
+                is_loaded=lambda: False,
+                wait_step=asyncio.sleep,
+                eval_ready_state=_slow_async_probe,
+                load_cap_ms=25,
+                poll_step_sec=0.01,
+                ready_state_interval_sec=0.0,
+            )
+            return capped, time.monotonic() - at0
+
+        async_capped, async_elapsed = asyncio.run(_check_async_probe())
+        self.assertTrue(async_capped)
+        self.assertLess(async_elapsed, 0.09)
+
+        # 2. Playwright sync & async wait for late inflight request to complete + quiet window
+        # even when wait_for_load_state("networkidle") returns immediately.
+        class LateRequestSyncPage:
+            url = "https://example.com/app"
+            main_frame = object()
+
+            def __init__(self) -> None:
+                self._listeners: dict[str, list[Any]] = {}
+                self.inflight_req = object()
+                self.inflight_finished = False
+                self.ticks = 0
+
+            def on(self, ev: str, fn: Any) -> None:
+                self._listeners.setdefault(ev, []).append(fn)
+
+            def _emit(self, ev: str, arg: Any) -> None:
+                for fn in self._listeners.get(ev, ()):
+                    fn(arg)
+
+            def goto(self, _url: str, *, wait_until: str = "load", timeout: int = 0) -> None:
+                doc_req = object()
+                self._emit("request", doc_req)
+
+                class _Req:
+                    frame = self.main_frame
+
+                class _Resp:
+                    status = 200
+                    url = "https://example.com/app"
+                    headers = {"content-type": "text/html"}
+                    request = _Req()
+
+                self._emit("response", _Resp())
+                self._emit("requestfinished", doc_req)
+                # Late XHR still inflight when goto("load") resolves:
+                self._emit("request", self.inflight_req)
+
+            def wait_for_load_state(self, *_a: Any, **_kw: Any) -> None:
+                # Sticky Playwright behavior: returns immediately even with inflight XHR!
+                return None
+
+            def wait_for_timeout(self, ms: int) -> None:
+                time.sleep(ms / 1000.0)
+                self.ticks += 1
+                if self.ticks == 2 and not self.inflight_finished:
+                    self.inflight_finished = True
+                    self._emit("requestfinished", self.inflight_req)
+
+            def evaluate(self, _js: str) -> dict[str, str]:
+                return {
+                    "html": f"<html><body>{'done' if self.inflight_finished else 'loading'}</body></html>",
+                    "innerText": "done" if self.inflight_finished else "loading",
+                    "title": "App",
+                    "url": self.url,
+                }
+
+        late_sync = LateRequestSyncPage()
+        res_late = navigate_and_capture_playwright_sync(
+            late_sync,
+            ScrapeRequest(url="https://example.com/app", timeout_ms=5000),
+            max_challenge_settle_sec=0.0,
+            settle_cap_ms=1000,
+        )
+        self.assertTrue(late_sync.inflight_finished)
+        self.assertEqual(res_late.visible_text_sample, "done")
+        self.assertFalse(res_late.load_capped)
+
+        # 3. 302 redirect followed by total stall on about:blank must re-raise TimeoutError (never load_capped rescue).
+        class RedirectStallSyncPage:
+            url = "about:blank"
+            main_frame = object()
+
+            def __init__(self) -> None:
+                self._listeners: list[Any] = []
+
+            def on(self, ev: str, fn: Any) -> None:
+                if ev == "response":
+                    self._listeners.append(fn)
+
+            def goto(self, _url: str, *, wait_until: str = "load", timeout: int = 0) -> None:
+                class _Req:
+                    frame = self.main_frame
+
+                class _Resp:
+                    status = 302
+                    url = "https://example.com/old"
+                    headers = {"location": "https://example.com/stalled"}
+                    request = _Req()
+
+                for fn in self._listeners:
+                    fn(_Resp())
+                raise TimeoutError("Page.goto: Timeout exceeded")
+
+            def content(self) -> str:
+                return ""
+
+        with self.assertRaises(TimeoutError):
+            navigate_and_capture_playwright_sync(
+                RedirectStallSyncPage(),
+                ScrapeRequest(url="https://example.com/old", timeout_ms=5000),
+                max_challenge_settle_sec=0.0,
+            )
+
+        class RedirectStallAsyncPage(RedirectStallSyncPage):
+            async def goto(self, _url: str, *, wait_until: str = "load", timeout: int = 0) -> None:  # type: ignore[override]
+                super().goto(_url, wait_until=wait_until, timeout=timeout)
+
+            async def content(self) -> str:  # type: ignore[override]
+                return ""
+
+        with self.assertRaises(TimeoutError):
+            asyncio.run(
+                navigate_and_capture_playwright_async(
+                    RedirectStallAsyncPage(),
+                    ScrapeRequest(url="https://example.com/old", timeout_ms=5000),
+                    max_challenge_settle_sec=0.0,
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

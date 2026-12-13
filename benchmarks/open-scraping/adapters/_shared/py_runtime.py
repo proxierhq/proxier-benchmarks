@@ -1425,13 +1425,15 @@ def looks_like_challenge(
 
 
 def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
-    """Register a main-frame navigation response listener BEFORE goto() so
-    http_status and headers always reflect the FINAL landed document response."""
+    """Register main-frame response and network activity listeners BEFORE goto() so
+    http_status/headers reflect the final document and post-load settle tracks real inflight requests."""
+    net_tracker = CDPNetworkIdleTracker()
     state: dict[str, Any] = {
         "status": 0,
         "headers": {},
         "url": "",
         "nav_seq": 0,
+        "network_tracker": net_tracker,
     }
 
     def _on_response(resp: Any) -> None:
@@ -1455,9 +1457,40 @@ def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
         except Exception:
             pass
 
+    def _on_request(req_obj: Any) -> None:
+        try:
+            net_tracker.on_request_started(str(id(req_obj)))
+        except Exception:
+            pass
+
+    def _on_request_done(req_obj: Any) -> None:
+        try:
+            net_tracker.on_request_finished(str(id(req_obj)))
+        except Exception:
+            pass
+
     if hasattr(page, "on"):
         page.on("response", _on_response)
+        for ev, cb in (
+            ("request", _on_request),
+            ("requestfinished", _on_request_done),
+            ("requestfailed", _on_request_done),
+        ):
+            try:
+                page.on(ev, cb)
+            except Exception:
+                pass
     return state
+
+
+def _has_committed_document(status: int, cur_url: str, partial_html: str) -> bool:
+    """Return True only when the page has moved off about:blank with a committed document."""
+    url_str = str(cur_url or "").strip()
+    if url_str in ("", "about:blank"):
+        return False
+    if status > 0 and not (300 <= status < 400):
+        return True
+    return bool(partial_html) and len(partial_html) >= 200
 
 
 def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | None = None) -> str:
@@ -1548,15 +1581,18 @@ class CDPNetworkIdleTracker:
         ts = time.monotonic() if now is None else float(now)
         self._inflight: set[str] = set()
         self._last_activity: float = ts
+        self._seen_events: bool = False
 
     def on_request_started(self, request_id: str, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else float(now)
+        self._seen_events = True
         if request_id:
             self._inflight.add(str(request_id))
         self._last_activity = ts
 
     def on_request_finished(self, request_id: str, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else float(now)
+        self._seen_events = True
         if request_id:
             self._inflight.discard(str(request_id))
         self._last_activity = ts
@@ -1569,6 +1605,10 @@ class CDPNetworkIdleTracker:
         ts = time.monotonic() if now is None else float(now)
         if ts > self._last_activity:
             self._last_activity = ts
+
+    @property
+    def has_seen_events(self) -> bool:
+        return self._seen_events
 
     @property
     def inflight_count(self) -> int:
@@ -1585,6 +1625,24 @@ class CDPNetworkIdleTracker:
         return max(0.0, quiet_sec - (ts - self._last_activity))
 
 
+def _call_ready_state_probe(probe: Callable[..., Any], rem_sec: float) -> Any:
+    """Invoke eval_ready_state, passing remaining load budget if it accepts a timeout arg."""
+    import inspect
+
+    try:
+        sig = inspect.signature(probe)
+        params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if params or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()):
+            return probe(rem_sec)
+    except (TypeError, ValueError):
+        pass
+    return probe()
+
+
 def wait_for_cdp_readiness_sync(
     *,
     hard_deadline: float,
@@ -1592,7 +1650,7 @@ def wait_for_cdp_readiness_sync(
     is_loaded: Callable[[], bool],
     drain_step: Callable[[float], None],
     network_tracker: CDPNetworkIdleTracker | None = None,
-    eval_ready_state: Callable[[], str | None] | None = None,
+    eval_ready_state: Callable[..., str | None] | None = None,
     is_network_idle: Callable[[], bool] | None = None,
     load_cap_ms: int = LOAD_CAP_MS,
     settle_quiet_ms: int = SETTLE_QUIET_MS,
@@ -1620,24 +1678,21 @@ def wait_for_cdp_readiness_sync(
         if rem <= 0:
             break
         drain_step(min(step_cap, rem))
-        loaded = bool(is_loaded())
+        if time.monotonic() <= load_deadline and bool(is_loaded()):
+            loaded = True
+            break
         if not loaded and eval_ready_state is not None:
             now = time.monotonic()
-            if (now - last_ready_check) >= ready_state_interval_sec:
+            rem_probe = load_deadline - now
+            if rem_probe > 0 and (now - last_ready_check) >= ready_state_interval_sec:
                 last_ready_check = now
                 try:
-                    if str(eval_ready_state() or "").strip().lower() == "complete":
+                    state = _call_ready_state_probe(eval_ready_state, rem_probe)
+                    if time.monotonic() <= load_deadline and str(state or "").strip().lower() == "complete":
                         loaded = True
                         break
                 except Exception:
                     pass
-
-    if not loaded and eval_ready_state is not None and time.monotonic() < hard_deadline:
-        try:
-            if str(eval_ready_state() or "").strip().lower() == "complete":
-                loaded = True
-        except Exception:
-            pass
 
     load_capped = not loaded
 
@@ -1672,7 +1727,7 @@ async def wait_for_cdp_readiness_async(
     is_loaded: Callable[[], bool],
     wait_step: Callable[[float], Any],
     network_tracker: CDPNetworkIdleTracker | None = None,
-    eval_ready_state: Callable[[], Any] | None = None,
+    eval_ready_state: Callable[..., Any] | None = None,
     is_network_idle: Callable[[], bool] | None = None,
     load_cap_ms: int = LOAD_CAP_MS,
     settle_quiet_ms: int = SETTLE_QUIET_MS,
@@ -1681,6 +1736,8 @@ async def wait_for_cdp_readiness_async(
     ready_state_interval_sec: float = 0.2,
 ) -> bool:
     """Async counterpart to wait_for_cdp_readiness_sync for async CDP adapters."""
+    import asyncio
+
     load_ms = compute_load_timeout_ms(hard_deadline, timeout_sec, load_cap_ms=load_cap_ms)
     load_deadline = min(hard_deadline, time.monotonic() + load_ms / 1000.0)
     loaded = bool(is_loaded())
@@ -1692,26 +1749,22 @@ async def wait_for_cdp_readiness_async(
         if rem <= 0:
             break
         await wait_step(min(step_cap, rem))
-        loaded = bool(is_loaded())
+        if time.monotonic() <= load_deadline and bool(is_loaded()):
+            loaded = True
+            break
         if not loaded and eval_ready_state is not None:
             now = time.monotonic()
-            if (now - last_ready_check) >= ready_state_interval_sec:
+            rem_probe = load_deadline - now
+            if rem_probe > 0 and (now - last_ready_check) >= ready_state_interval_sec:
                 last_ready_check = now
                 try:
-                    state = await eval_ready_state()
-                    if str(state or "").strip().lower() == "complete":
+                    probe_coro = _call_ready_state_probe(eval_ready_state, rem_probe)
+                    state = await asyncio.wait_for(probe_coro, timeout=max(0.005, rem_probe))
+                    if time.monotonic() <= load_deadline and str(state or "").strip().lower() == "complete":
                         loaded = True
                         break
                 except Exception:
                     pass
-
-    if not loaded and eval_ready_state is not None and time.monotonic() < hard_deadline:
-        try:
-            state = await eval_ready_state()
-            if str(state or "").strip().lower() == "complete":
-                loaded = True
-        except Exception:
-            pass
 
     load_capped = not loaded
 
@@ -2521,19 +2574,39 @@ def navigate_and_capture_playwright_sync(
                 partial_html = safe_page_content_sync(page, retries=2, deadline=hard_deadline)
             except Exception:
                 partial_html = ""
-            if int(state.get("status") or 0) <= 0 and (
-                not partial_html or len(partial_html) < 200 or cur_url in ("", "about:blank")
-            ):
+            if not _has_committed_document(int(state.get("status") or 0), cur_url, partial_html):
                 raise
 
-    # Shared post-load network-quiet settle (500ms quiet window, capped at SETTLE_CAP_MS;
-    # skipped when load already hit LOAD_CAP_MS so capped pages do not burn extra settle time).
+    # Shared post-load network-quiet settle (fresh 500ms quiet window with zero inflight requests,
+    # capped at SETTLE_CAP_MS; skipped when load already hit LOAD_CAP_MS).
     idle_ms = 0 if hit_load_cap else compute_settle_timeout_ms(hard_deadline, settle_cap_ms=settle_cap_ms)
     if idle_ms > 0:
-        try:
-            page.wait_for_load_state("networkidle", timeout=idle_ms)
-        except Exception:
-            pass
+        net_tracker = state.get("network_tracker")
+        if isinstance(net_tracker, CDPNetworkIdleTracker) and net_tracker.has_seen_events:
+            def _pw_sync_step(step_sec: float) -> None:
+                step_ms = max(10, int(step_sec * 1000))
+                if hasattr(page, "wait_for_timeout"):
+                    try:
+                        page.wait_for_timeout(step_ms)
+                        return
+                    except Exception:
+                        pass
+                time.sleep(step_sec)
+
+            wait_for_cdp_readiness_sync(
+                hard_deadline=hard_deadline,
+                timeout_sec=timeout_sec,
+                is_loaded=lambda: True,
+                drain_step=_pw_sync_step,
+                network_tracker=net_tracker,
+                settle_quiet_ms=SETTLE_QUIET_MS,
+                settle_cap_ms=settle_cap_ms,
+            )
+        else:
+            try:
+                page.wait_for_load_state("networkidle", timeout=idle_ms)
+            except Exception:
+                pass
 
     def _capture_frame_snapshot(
         *,
@@ -2787,17 +2860,37 @@ async def navigate_and_capture_playwright_async(
                 partial_html = await safe_page_content_async(page, retries=2, deadline=hard_deadline)
             except Exception:
                 partial_html = ""
-            if int(state.get("status") or 0) <= 0 and (
-                not partial_html or len(partial_html) < 200 or cur_url in ("", "about:blank")
-            ):
+            if not _has_committed_document(int(state.get("status") or 0), cur_url, partial_html):
                 raise
 
     idle_ms = 0 if hit_load_cap else compute_settle_timeout_ms(hard_deadline, settle_cap_ms=settle_cap_ms)
     if idle_ms > 0:
-        try:
-            await page.wait_for_load_state("networkidle", timeout=idle_ms)
-        except Exception:
-            pass
+        net_tracker = state.get("network_tracker")
+        if isinstance(net_tracker, CDPNetworkIdleTracker) and net_tracker.has_seen_events:
+            async def _pw_async_step(step_sec: float) -> None:
+                step_ms = max(10, int(step_sec * 1000))
+                if hasattr(page, "wait_for_timeout"):
+                    try:
+                        await page.wait_for_timeout(step_ms)
+                        return
+                    except Exception:
+                        pass
+                await asyncio.sleep(step_sec)
+
+            await wait_for_cdp_readiness_async(
+                hard_deadline=hard_deadline,
+                timeout_sec=timeout_sec,
+                is_loaded=lambda: True,
+                wait_step=_pw_async_step,
+                network_tracker=net_tracker,
+                settle_quiet_ms=SETTLE_QUIET_MS,
+                settle_cap_ms=settle_cap_ms,
+            )
+        else:
+            try:
+                await page.wait_for_load_state("networkidle", timeout=idle_ms)
+            except Exception:
+                pass
 
     async def _capture_frame_snapshot(
         *,

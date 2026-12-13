@@ -1219,11 +1219,27 @@ export function looksLikeChallenge(httpStatus, headers, title, htmlText, rendere
 }
 
 export function attachMainFrameResponseTracker(page) {
+  const networkTracker = new NetworkIdleTracker();
+  const reqIds = new WeakMap();
+  let nextReqId = 1;
+  const reqIdOf = (reqObj) => {
+    if (!reqObj || (typeof reqObj !== "object" && typeof reqObj !== "function")) {
+      return String(reqObj ?? "");
+    }
+    let id = reqIds.get(reqObj);
+    if (!id) {
+      id = `pw-${nextReqId++}`;
+      reqIds.set(reqObj, id);
+    }
+    return id;
+  };
+
   const state = {
     status: 0,
     headers: {},
     url: "",
     navSeq: 0,
+    networkTracker,
   };
 
   const onResponse = (resp) => {
@@ -1250,10 +1266,48 @@ export function attachMainFrameResponseTracker(page) {
     }
   };
 
+  const onRequest = (reqObj) => {
+    try {
+      networkTracker.onRequestStarted(reqIdOf(reqObj));
+    } catch {
+      // ignore
+    }
+  };
+  const onRequestDone = (reqObj) => {
+    try {
+      networkTracker.onRequestFinished(reqIdOf(reqObj));
+    } catch {
+      // ignore
+    }
+  };
+
   if (page && typeof page.on === "function") {
     page.on("response", onResponse);
+    for (const [ev, cb] of [
+      ["request", onRequest],
+      ["requestfinished", onRequestDone],
+      ["requestfailed", onRequestDone],
+    ]) {
+      try {
+        page.on(ev, cb);
+      } catch {
+        // ignore mock pages without request lifecycle events
+      }
+    }
   }
   return state;
+}
+
+function hasCommittedDocument(status, curUrl, partialHtml) {
+  const urlStr = String(curUrl || "").trim();
+  if (!urlStr || urlStr === "about:blank") {
+    return false;
+  }
+  const code = Number(status || 0);
+  if (code > 0 && !(code >= 300 && code < 400)) {
+    return true;
+  }
+  return Boolean(partialHtml) && partialHtml.length >= 200;
 }
 
 function raceDeadline(promise, ms, label = "operation timed out") {
@@ -1375,9 +1429,11 @@ export class NetworkIdleTracker {
   constructor(nowMs = Date.now()) {
     this._inflight = new Set();
     this._lastActivityMs = nowMs;
+    this._seenEvents = false;
   }
 
   onRequestStarted(requestId, nowMs = Date.now()) {
+    this._seenEvents = true;
     if (requestId !== undefined && requestId !== null && String(requestId) !== "") {
       this._inflight.add(String(requestId));
     }
@@ -1385,6 +1441,7 @@ export class NetworkIdleTracker {
   }
 
   onRequestFinished(requestId, nowMs = Date.now()) {
+    this._seenEvents = true;
     if (requestId !== undefined && requestId !== null && String(requestId) !== "") {
       this._inflight.delete(String(requestId));
     }
@@ -1399,6 +1456,10 @@ export class NetworkIdleTracker {
     if (nowMs > this._lastActivityMs) {
       this._lastActivityMs = nowMs;
     }
+  }
+
+  get hasSeenEvents() {
+    return this._seenEvents;
   }
 
   get inflightCount() {
@@ -1669,18 +1730,23 @@ export async function navigateAndCapturePlaywright(
       } catch {
         partialHtml = "";
       }
-      if (
-        Number(state.status || 0) <= 0 &&
-        (!partialHtml || partialHtml.length < 200 || curUrl === "" || curUrl === "about:blank")
-      ) {
+      if (!hasCommittedDocument(state.status, curUrl, partialHtml)) {
         throw err;
       }
     }
   }
 
   const idleMs = hitLoadCap ? 0 : computeSettleTimeoutMs(deadline, { settleCapMs });
-  if (idleMs > 0 && typeof page.waitForLoadState === "function") {
-    await page.waitForLoadState("networkidle", { timeout: idleMs }).catch(() => {});
+  if (idleMs > 0) {
+    const netTracker = state.networkTracker;
+    if (netTracker instanceof NetworkIdleTracker && netTracker.hasSeenEvents) {
+      await waitForNetworkQuiet(netTracker, deadline, {
+        settleQuietMs: SETTLE_QUIET_MS,
+        settleCapMs,
+      });
+    } else if (typeof page.waitForLoadState === "function") {
+      await page.waitForLoadState("networkidle", { timeout: idleMs }).catch(() => {});
+    }
   }
 
   const captureFrameSnapshot = async (opts = {}) => {

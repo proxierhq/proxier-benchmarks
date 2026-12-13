@@ -1938,3 +1938,92 @@ test("shared readiness policy enforces LOAD_CAP_MS, SETTLE_QUIET_MS, SETTLE_CAP_
   });
   assert.equal(wire.load_capped, true);
 });
+
+test("navigateAndCapturePlaywright waits for late inflight requests and rejects 302 redirect stall on about:blank", async () => {
+  // 1. Late inflight request after goto('load') must finish before snapshot even if networkidle is sticky.
+  const listeners = new Map();
+  const emit = (ev, arg) => {
+    for (const fn of listeners.get(ev) || []) fn(arg);
+  };
+  const mainFrame = {};
+  const inflightReq = { url: "https://example.com/api/data" };
+  let inflightFinished = false;
+  const latePage = {
+    url: () => "https://example.com/app",
+    mainFrame: () => mainFrame,
+    on(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    async goto() {
+      const docReq = { url: "https://example.com/app" };
+      emit("request", docReq);
+      emit("response", {
+        status: () => 200,
+        url: () => "https://example.com/app",
+        headers: () => ({ "content-type": "text/html" }),
+        request: () => ({ frame: () => mainFrame }),
+      });
+      emit("requestfinished", docReq);
+      emit("request", inflightReq);
+      setTimeout(() => {
+        inflightFinished = true;
+        emit("requestfinished", inflightReq);
+      }, 120);
+    },
+    async waitForLoadState() {
+      // Sticky no-op
+    },
+    async evaluate() {
+      return {
+        html: `<html><body>${inflightFinished ? "hydrated" : "loading"}</body></html>`,
+        innerText: inflightFinished ? "hydrated" : "loading",
+        title: "App",
+        url: "https://example.com/app",
+      };
+    },
+  };
+
+  const resLate = await navigateAndCapturePlaywright(
+    latePage,
+    { url: "https://example.com/app", timeout_ms: 5000, capture_screenshot: false },
+    { maxChallengeSettleMs: 0, settleCapMs: 1200 },
+  );
+  assert.equal(inflightFinished, true);
+  assert.equal(resLate.visible_text_sample, "hydrated");
+  assert.equal(resLate.load_capped, false);
+
+  // 2. 302 redirect followed by total stall on about:blank must reject instead of recovering as load_capped.
+  const stallListeners = [];
+  const stallPage = {
+    url: () => "about:blank",
+    mainFrame: () => mainFrame,
+    on(ev, fn) {
+      if (ev === "response") stallListeners.push(fn);
+    },
+    async goto() {
+      for (const fn of stallListeners) {
+        fn({
+          status: () => 302,
+          url: () => "https://example.com/old",
+          headers: () => ({ location: "https://example.com/stalled" }),
+          request: () => ({ frame: () => mainFrame }),
+        });
+      }
+      throw new Error("TimeoutError: page.goto: Timeout 25000ms exceeded");
+    },
+    async content() {
+      return "";
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      navigateAndCapturePlaywright(
+        stallPage,
+        { url: "https://example.com/old", timeout_ms: 5000, capture_screenshot: false },
+        { maxChallengeSettleMs: 0 },
+      ),
+    /TimeoutError/,
+  );
+});
