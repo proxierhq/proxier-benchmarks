@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1
+
+FROM golang:1.26.8-alpine AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY benchmarks/open-scraping/cmd ./benchmarks/open-scraping/cmd
+COPY benchmarks/open-scraping/internal ./benchmarks/open-scraping/internal
+COPY benchmarks/open-scraping/migrations ./benchmarks/open-scraping/migrations
+
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/engine ./benchmarks/open-scraping/cmd/engine
+
+FROM alpine:3.21
+RUN apk add --no-cache git ca-certificates \
+    && addgroup -g 65532 -S proxier \
+    && adduser -u 65532 -S -G proxier -h /app proxier \
+    && mkdir -p /data/screenshots /app \
+    && chown -R 65532:65532 /data/screenshots /app
+
+WORKDIR /app
+
+COPY --from=builder /out/engine /usr/local/bin/engine
+COPY benchmarks/open-scraping/seeds ./seeds
+
+ENV API_BIND_ADDR=:8080
+EXPOSE 8080
+
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/engine"]
