@@ -15,7 +15,7 @@ import (
 // outside adapters/_shared/ — including multiline calls, aliased sleep imports/calls,
 // and direct wait_for_load_state / waitForLoadState invocations.
 var forbiddenWaitPattern = regexp.MustCompile(
-	`(?s)(?:from\s+(?:time|asyncio)\s+import\b[^\n]*\bsleep\b|\b(?:time|asyncio)\s*\.\s*sleep\s*\(|\bsleep\s*\(|wait_for_timeout\s*\(|waitForTimeout\s*\(|setTimeout\s*\(|wait_for_load_state\s*\(|waitForLoadState\s*\(|\bmax_wait\b|\bwait_until\b|\bwaitUntil\b|networkidle|\bnetwork_idle\b|\bdelay_before_return_html\b|sb\s*\.\s*cdp\s*\.\s*sleep\s*\(|sb\s*\.\s*cdp\s*\.\s*page\s*\.\s*wait\s*\()`,
+	`(?s)(?:from\s+(?:time|asyncio)\s+import\s*(?:\([^)]*\bsleep\b[^)]*\)|[^\n]*\bsleep\b)|\b(?:time|asyncio)\s*\.\s*sleep\s*\(|\bsleep\s*\(|wait_for_timeout\s*\(|waitForTimeout\s*\(|setTimeout\s*\(|wait_for_load_state\s*\(|waitForLoadState\s*\(|\bmax_wait\b|\bwait_until\b|\bwaitUntil\b|networkidle|\bnetwork_idle\b|\bdelay_before_return_html\b|sb\s*\.\s*cdp\s*\.\s*sleep\s*\(|sb\s*\.\s*cdp\s*\.\s*page\s*\.\s*wait\s*\()`,
 )
 
 type allowRule struct {
@@ -94,27 +94,58 @@ var allowedReadinessExceptions = map[string][]allowRule{
 	},
 }
 
-var jsBlockCommentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)
+var (
+	jsBlockCommentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	pyTripleDoubleRe = regexp.MustCompile(`(?s)""".*?"""`)
+	pyTripleSingleRe = regexp.MustCompile(`(?s)'''.*?'''`)
+)
+
+func stripInlineComment(line string, isPython bool) string {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' || (!isPython && ch == '`') {
+			quote = ch
+			continue
+		}
+		if isPython && ch == '#' {
+			return line[:i]
+		}
+		if !isPython && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return line[:i]
+		}
+	}
+	return line
+}
 
 func stripSourceComments(src string, isPython bool) string {
-	if !isPython {
-		// Replace block comments with equivalent newlines to preserve line numbers.
-		src = jsBlockCommentRe.ReplaceAllStringFunc(src, func(m string) string {
-			return strings.Repeat("\n", strings.Count(m, "\n"))
-		})
+	preserveNewlines := func(m string) string {
+		return strings.Repeat("\n", strings.Count(m, "\n"))
+	}
+	if isPython {
+		src = pyTripleDoubleRe.ReplaceAllStringFunc(src, preserveNewlines)
+		src = pyTripleSingleRe.ReplaceAllStringFunc(src, preserveNewlines)
+	} else {
+		src = jsBlockCommentRe.ReplaceAllStringFunc(src, preserveNewlines)
 	}
 	lines := strings.Split(src, "\n")
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if isPython {
-			if strings.HasPrefix(trimmed, "#") {
-				lines[i] = ""
-			}
-		} else {
-			if strings.HasPrefix(trimmed, "//") {
-				lines[i] = ""
-			}
-		}
+		lines[i] = stripInlineComment(line, isPython)
 	}
 	return strings.Join(lines, "\n")
 }

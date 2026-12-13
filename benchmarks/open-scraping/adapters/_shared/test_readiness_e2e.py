@@ -164,6 +164,7 @@ class _LocalHTTPRuntimePage:
             self._active_fetch.cancel()
         if self._sub_thread is not None:
             self._sub_thread.join(timeout=2.0)
+            assert not self._sub_thread.is_alive(), "Playwright E2E subresource thread still alive after close()"
 
     def _run_navigation(self, url: str, wait_until: str, timeout_ms: int) -> None:
         nav_deadline = time.monotonic() + timeout_ms / 1000.0
@@ -313,6 +314,7 @@ class ReadinessE2ETest(unittest.TestCase):
         finally:
             sub_fetch.cancel()
             sub_thread.join(timeout=2.0)
+            self.assertFalse(sub_thread.is_alive(), msg="CDP sync subresource fetch worker still alive after teardown")
 
     async def _run_cdp_async_scenario(self, load_cap_ms: int) -> tuple[bool, float]:
         url = f"{self.base_url}/slow-page"
