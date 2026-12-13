@@ -77,6 +77,7 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 				TimingMS:      1240,
 				PeakMemoryMB:  &mem50,
 				MemoryScope:   "container_cgroup",
+				LoadCapped:    true,
 			},
 		},
 	}
@@ -128,7 +129,7 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 	if len(decoded.Contenders) != 1 || decoded.Contenders[0].SuccessRate != 100.0 {
 		t.Errorf("unexpected contenders: %+v", decoded.Contenders)
 	}
-	if len(decoded.Attempts) != 1 || decoded.Attempts[0].JudgeModel == nil || *decoded.Attempts[0].JudgeModel != "jev-1.14.0" {
+	if len(decoded.Attempts) != 1 || decoded.Attempts[0].JudgeModel == nil || *decoded.Attempts[0].JudgeModel != "jev-1.14.0" || !decoded.Attempts[0].LoadCapped {
 		t.Errorf("unexpected attempts: %+v", decoded.Attempts)
 	}
 }

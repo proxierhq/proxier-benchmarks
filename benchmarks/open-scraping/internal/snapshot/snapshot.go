@@ -48,6 +48,7 @@ type AttemptRecord struct {
 	TimingMS        int      `json:"timing_ms"`
 	PeakMemoryMB    *float64 `json:"peak_memory_mb,omitempty"`
 	MemoryScope     string   `json:"memory_scope"`
+	LoadCapped      bool     `json:"load_capped,omitempty"`
 }
 
 // DailySnapshot is the canonical compact JSON format written to benchmarks/open-scraping/results/daily/YYYY-MM-DD.json.

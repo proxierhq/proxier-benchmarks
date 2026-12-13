@@ -170,6 +170,20 @@ func TestEmbeddedMigrationsBenchSchemaOnly(t *testing.T) {
 		}
 	}
 
+	raw0015, err := fs.ReadFile(migrations.FS, "0015_attempt_load_capped.sql")
+	if err != nil {
+		t.Fatalf("read 0015_attempt_load_capped.sql: %v", err)
+	}
+	sql0015 := string(raw0015)
+	for _, tok := range []string{
+		"ALTER TABLE bench.attempts",
+		"ADD COLUMN IF NOT EXISTS load_capped BOOLEAN NOT NULL DEFAULT FALSE",
+	} {
+		if !strings.Contains(sql0015, tok) {
+			t.Errorf("0015_attempt_load_capped.sql missing expected token %q", tok)
+		}
+	}
+
 	for _, name := range files {
 		content, readErr := fs.ReadFile(migrations.FS, name)
 		if readErr != nil {

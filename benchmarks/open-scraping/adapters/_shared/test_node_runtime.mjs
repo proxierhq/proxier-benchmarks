@@ -6,16 +6,25 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import {
+  LOAD_CAP_MS,
+  NetworkIdleTracker,
+  SETTLE_CAP_MS,
+  SETTLE_QUIET_MS,
+  buildScrapeResponse,
   classifyErrorKind,
+  computeLoadTimeoutMs,
+  computeSettleTimeoutMs,
   createAdapterServer,
   encodeScreenshotWebpB64,
   extractHtmlMetadata,
   filterHeadersSubset,
+  navigateAndCapturePlaywright,
   normalizeToolVersion,
   parseProxyUrl,
   parseWebpDimensions,
   resolvePackageVersion,
   scrubProxyCredentials,
+  waitForNetworkQuiet,
 } from "./node_runtime.mjs";
 import { createFirecrawlScrapeFn } from "../firecrawl/app.mjs";
 
@@ -1828,4 +1837,240 @@ test("/healthz toolVersion callback never overlaps an active or disconnected scr
   } finally {
     await close();
   }
+});
+
+test("shared readiness policy enforces LOAD_CAP_MS, SETTLE_QUIET_MS, SETTLE_CAP_MS, and load_capped", async () => {
+  assert.equal(LOAD_CAP_MS, 25_000);
+  assert.equal(SETTLE_QUIET_MS, 500);
+  assert.equal(SETTLE_CAP_MS, 2_500);
+
+  const now = Date.now();
+  const load60 = computeLoadTimeoutMs(now + 60_000, 60_000);
+  assert.ok(load60 <= LOAD_CAP_MS && load60 >= LOAD_CAP_MS - 50, `unexpected load60=${load60}`);
+  assert.ok(computeLoadTimeoutMs(now + 5_000, 5_000) < 4_500);
+
+  assert.equal(computeSettleTimeoutMs(now + 10_000), SETTLE_CAP_MS);
+  assert.equal(computeSettleTimeoutMs(now + 1_000), 0);
+
+  // NetworkIdleTracker quiet window.
+  const tracker = new NetworkIdleTracker(1000);
+  tracker.onRequestStarted("req-1", 1100);
+  assert.equal(tracker.isQuiet(2000, 500), false);
+  tracker.onRequestFinished("req-1", 2000);
+  assert.equal(tracker.isQuiet(2300, 500), false);
+  assert.equal(tracker.isQuiet(2550, 500), true);
+
+  // waitForNetworkQuiet finishes promptly once quiet (no unconditional fixed sleeps).
+  const tQuiet = Date.now();
+  const quietTracker = new NetworkIdleTracker(tQuiet);
+  await waitForNetworkQuiet(quietTracker, tQuiet + 10_000, {
+    settleQuietMs: 60,
+    settleCapMs: 500,
+    pollStepMs: 20,
+  });
+  const quietElapsed = Date.now() - tQuiet;
+  assert.ok(quietElapsed >= 45 && quietElapsed < 350, `quietElapsed=${quietElapsed}ms`);
+
+  // waitForNetworkQuiet caps at settleCapMs when a request stays inflight.
+  const tBusy = Date.now();
+  const busyTracker = new NetworkIdleTracker(tBusy);
+  busyTracker.onRequestStarted("beacon-1", tBusy);
+  await waitForNetworkQuiet(busyTracker, tBusy + 10_000, {
+    settleQuietMs: 50,
+    settleCapMs: 120,
+    pollStepMs: 20,
+  });
+  const busyElapsed = Date.now() - tBusy;
+  assert.ok(busyElapsed >= 95 && busyElapsed < 400, `busyElapsed=${busyElapsed}ms`);
+
+  // navigateAndCapturePlaywright caps goto at LOAD_CAP_MS, rescues DOM, sets load_capped=true, and skips networkidle.
+  let seenGotoTimeout = 0;
+  let networkIdleCalled = false;
+  const listeners = [];
+  const mainFrame = {};
+  const fakePage = {
+    url: () => "https://example.com/slow",
+    mainFrame: () => mainFrame,
+    on(ev, fn) {
+      if (ev === "response") listeners.push(fn);
+    },
+    async goto(_url, opts) {
+      seenGotoTimeout = opts.timeout;
+      for (const fn of listeners) {
+        fn({
+          status: () => 200,
+          url: () => "https://example.com/slow",
+          headers: () => ({ "content-type": "text/html" }),
+          request: () => ({ frame: () => mainFrame }),
+        });
+      }
+      throw new Error(`TimeoutError: page.goto: Timeout ${opts.timeout}ms exceeded`);
+    },
+    async waitForLoadState(state) {
+      if (state === "networkidle") networkIdleCalled = true;
+    },
+    async content() {
+      return `<html><head><title>Slow</title></head><body>${"body ".repeat(60)}</body></html>`;
+    },
+    async evaluate() {
+      return {
+        html: `<html><head><title>Slow</title></head><body>${"body ".repeat(60)}</body></html>`,
+        innerText: "Slow page content ".repeat(20),
+        title: "Slow",
+        url: "https://example.com/slow",
+      };
+    },
+  };
+
+  const req = { url: "https://example.com/slow", timeout_ms: 60_000, capture_screenshot: false };
+  const res = await navigateAndCapturePlaywright(fakePage, req, { maxChallengeSettleMs: 0 });
+  assert.equal(res.load_capped, true);
+  assert.ok(seenGotoTimeout <= LOAD_CAP_MS, `seenGotoTimeout=${seenGotoTimeout}`);
+  assert.equal(networkIdleCalled, false);
+
+  const wire = await buildScrapeResponse({
+    req,
+    rawResult: res,
+    timingMs: 150,
+    peakMemoryMb: 40,
+    memoryScope: "container_cgroup",
+    supportsScreenshots: false,
+  });
+  assert.equal(wire.load_capped, true);
+});
+
+test("navigateAndCapturePlaywright waits for late inflight requests and rejects 302 redirect stall on about:blank", async () => {
+  // 1. Late inflight request after goto('load') must finish before snapshot even if networkidle is sticky.
+  const listeners = new Map();
+  const emit = (ev, arg) => {
+    for (const fn of listeners.get(ev) || []) fn(arg);
+  };
+  const mainFrame = {};
+  const inflightReq = { url: "https://example.com/api/data" };
+  let inflightFinished = false;
+  const latePage = {
+    url: () => "https://example.com/app",
+    mainFrame: () => mainFrame,
+    on(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    async goto() {
+      const docReq = { url: "https://example.com/app" };
+      emit("request", docReq);
+      emit("response", {
+        status: () => 200,
+        url: () => "https://example.com/app",
+        headers: () => ({ "content-type": "text/html" }),
+        request: () => ({ frame: () => mainFrame }),
+      });
+      emit("requestfinished", docReq);
+      emit("request", inflightReq);
+      setTimeout(() => {
+        inflightFinished = true;
+        emit("requestfinished", inflightReq);
+      }, 120);
+    },
+    async waitForLoadState() {
+      // Sticky no-op
+    },
+    async evaluate() {
+      return {
+        html: `<html><body>${inflightFinished ? "hydrated" : "loading"}</body></html>`,
+        innerText: inflightFinished ? "hydrated" : "loading",
+        title: "App",
+        url: "https://example.com/app",
+      };
+    },
+  };
+
+  const resLate = await navigateAndCapturePlaywright(
+    latePage,
+    { url: "https://example.com/app", timeout_ms: 5000, capture_screenshot: false },
+    { maxChallengeSettleMs: 0, settleCapMs: 1200 },
+  );
+  assert.equal(inflightFinished, true);
+  assert.equal(resLate.visible_text_sample, "hydrated");
+  assert.equal(resLate.load_capped, false);
+
+  // 1b. Zero requests before load, then a fetch scheduled 25 ms after load must still be awaited.
+  const postListeners = new Map();
+  const emitPost = (ev, arg) => {
+    for (const fn of postListeners.get(ev) || []) fn(arg);
+  };
+  let postFetchDone = false;
+  const postPage = {
+    url: () => "https://example.com/post-load",
+    mainFrame: () => mainFrame,
+    on(ev, fn) {
+      if (!postListeners.has(ev)) postListeners.set(ev, []);
+      postListeners.get(ev).push(fn);
+    },
+    async goto() {
+      emitPost("response", {
+        status: () => 200,
+        url: () => "https://example.com/post-load",
+        headers: () => ({ "content-type": "text/html" }),
+        request: () => ({ frame: () => mainFrame }),
+      });
+      setTimeout(() => {
+        const reqObj = { url: "https://example.com/api/post" };
+        emitPost("request", reqObj);
+        setTimeout(() => {
+          postFetchDone = true;
+          emitPost("requestfinished", reqObj);
+        }, 80);
+      }, 25);
+    },
+    async waitForLoadState() {},
+    async evaluate() {
+      return {
+        html: `<html><body>${postFetchDone ? "post-ready" : "early"}</body></html>`,
+        innerText: postFetchDone ? "post-ready" : "early",
+        title: "Post",
+        url: "https://example.com/post-load",
+      };
+    },
+  };
+  const resPost = await navigateAndCapturePlaywright(
+    postPage,
+    { url: "https://example.com/post-load", timeout_ms: 5000, capture_screenshot: false },
+    { maxChallengeSettleMs: 0, settleCapMs: 1200 },
+  );
+  assert.equal(postFetchDone, true);
+  assert.equal(resPost.visible_text_sample, "post-ready");
+
+  // 2. 302 redirect followed by total stall on about:blank must reject instead of recovering as load_capped.
+  const stallListeners = [];
+  const stallPage = {
+    url: () => "about:blank",
+    mainFrame: () => mainFrame,
+    on(ev, fn) {
+      if (ev === "response") stallListeners.push(fn);
+    },
+    async goto() {
+      for (const fn of stallListeners) {
+        fn({
+          status: () => 302,
+          url: () => "https://example.com/old",
+          headers: () => ({ location: "https://example.com/stalled" }),
+          request: () => ({ frame: () => mainFrame }),
+        });
+      }
+      throw new Error("TimeoutError: page.goto: Timeout 25000ms exceeded");
+    },
+    async content() {
+      return "";
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      navigateAndCapturePlaywright(
+        stallPage,
+        { url: "https://example.com/old", timeout_ms: 5000, capture_screenshot: false },
+        { maxChallengeSettleMs: 0 },
+      ),
+    /TimeoutError/,
+  );
 });

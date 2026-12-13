@@ -76,6 +76,7 @@ type ScrapeResponse struct {
 	TimingMS          int               `json:"timing_ms"`
 	PeakMemoryMB      *float64          `json:"peak_memory_mb,omitempty"`
 	MemoryScope       string            `json:"memory_scope"`
+	LoadCapped        bool              `json:"load_capped,omitempty"`
 	ErrorKind         string            `json:"error_kind"`
 	ErrorMessage      string            `json:"error_message"`
 	ScreenshotWebPB64 string            `json:"screenshot_webp_b64,omitempty"`
