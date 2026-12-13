@@ -8,10 +8,10 @@ on:
       - 'go.sum'
       - 'pkg/**'
       - 'benchmarks/open-scraping/**'
-      - '.github/workflows/open-scraping-ci.yml'
-    paths-ignore:
-      - '**.md'
-      - 'benchmarks/open-scraping/results/**'
+      - '.github/workflows/**'
+      - '!**/*.md'
+      - '!*.md'
+      - '!benchmarks/open-scraping/results/**'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -19,10 +19,10 @@ on:
       - 'go.sum'
       - 'pkg/**'
       - 'benchmarks/open-scraping/**'
-      - '.github/workflows/open-scraping-ci.yml'
-    paths-ignore:
-      - '**.md'
-      - 'benchmarks/open-scraping/results/**'
+      - '.github/workflows/**'
+      - '!**/*.md'
+      - '!*.md'
+      - '!benchmarks/open-scraping/results/**'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
