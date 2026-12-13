@@ -1161,9 +1161,9 @@ export function isTimeoutError(err) {
     return true;
   }
   const rawMsg = String(err?.message || err || "");
-  // Strip http(s):// URLs before inspecting timeout phrases so target paths like
-  // https://example.com/timeout-guide never trigger timeout recovery on non-timeout errors.
-  const sanitized = rawMsg.replace(/https?:\/\/[^\s"'<>)]+/gi, " ").toLowerCase();
+  // Strip http(s):// URLs (including parentheses in path segments) before inspecting
+  // timeout phrases so target URLs never trigger timeout recovery on non-timeout errors.
+  const sanitized = rawMsg.replace(/https?:\/\/[^\s"'<>]+/gi, " ").toLowerCase();
   return (
     sanitized.includes("timed out") ||
     sanitized.includes("etimedout") ||

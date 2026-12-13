@@ -465,6 +465,10 @@ test("lightpanda enforces LOAD_CAP_MS, runs post-load settle, and classifies loa
     false,
   );
   assert.equal(
+    isTimeoutError(new Error('net::ERR_ABORTED at "https://example.com/guide(v2)/timeout-guide"')),
+    false,
+  );
+  assert.equal(
     isTimeoutError(new Error("Page.goto: Timeout 25000ms exceeded.")),
     true,
   );
