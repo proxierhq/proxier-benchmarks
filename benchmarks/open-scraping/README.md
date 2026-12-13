@@ -36,13 +36,13 @@ Live interactive leaderboard & "Test Any Domain" tool: **[proxier.com/benchmarks
 
 ### Documented Per-Engine Architectural Deviations
 
-Every engine runs in its upstream default configuration. Architectural differences inherent to a tool's runtime are documented below rather than artificially stripped:
+Each engine runs in its documented flagship or default configuration. Architectural differences inherent to a tool's runtime or documented stealth options are recorded below:
 
 | Engine(s) | Documented Deviation | Rationale |
 |---|---|---|
-| `firecrawl` | Persistent warm 6-container stack (`stack_cgroup`); internal Playwright service controls page waits | Self-hosted Firecrawl requires its API, worker, Redis, Postgres, and Playwright sidecar stack; container-level cgroup sum accounts for all 6 containers. |
-| `camoufox`, `clearcote`, `cloakbrowser`, `invisible-playwright`, `shardbrowser`, `obscura` | Exit-IP GeoIP/timezone alignment enabled when proxied | Upstream stealth defaults match browser timezone and locale to the residential proxy exit IP. |
-| `scrapling`, `botasaurus`, `crawlee-js`, `zendriver` | Tool-native stealth flags (`solve_cloudflare`, `google_search`, `google_get`, fingerprint injection, Chromium defaults) preserved | Evaluates each tool's documented flagship anti-bot behavior without modifying upstream stealth features. |
+| `firecrawl` | Persistent warm 6-container stack (`stack_cgroup`); internal Playwright service controls page waits | Self-hosted Firecrawl requires its benchmark adapter, Firecrawl API, Redis, RabbitMQ, Postgres, and Playwright containers; `stack_cgroup` sums peak memory across all 6 containers. |
+| `camoufox`, `clearcote`, `cloakbrowser`, `invisible-playwright`, `shardbrowser`, `obscura` | Exit-IP GeoIP/timezone alignment enabled when proxied | Stealth configurations match browser timezone and locale to the residential proxy exit IP. |
+| `scrapling`, `botasaurus`, `crawlee-js`, `zendriver` | Documented flagship stealth options (`solve_cloudflare`, `google_search`, `google_get`, fingerprint injection, Chromium defaults) enabled | Evaluates each tool's documented anti-bot mode as benchmark-selected configuration. |
 | `obscura`, `lightpanda`, `curl-cffi`, `scrapy`, `wreq` | `supports_screenshots = false` | Headless Rust/Zig engines without screenshot rendering support and pure HTTP clients skip screenshot capture. |
 
 ## Third-Party Licensing, Frozen Pins & Container Build Policy
