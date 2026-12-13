@@ -430,8 +430,17 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             )
             return str(res) if isinstance(res, str) else None
 
+        def _drain_sb_cdp(step: float) -> None:
+            if step <= 0:
+                return
+            loop = getattr(sb.cdp, "loop", None)
+            if loop is not None and callable(getattr(loop, "run_until_complete", None)):
+                loop.run_until_complete(asyncio.sleep(step))
+            else:
+                sb.cdp.sleep(step)
+
         # Shared readiness policy: capped load/readyState wait (LOAD_CAP_MS) + network-quiet settle.
-        if nav_timed_out:
+        if nav_timed_out and not load_state["fired"]:
             load_capped = True
         else:
             rem_load_ms = int((nav_deadline - time.monotonic()) * 1000)
@@ -442,7 +451,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                     hard_deadline=deadline,
                     timeout_sec=timeout_sec,
                     is_loaded=lambda: load_state["fired"],
-                    drain_step=lambda step: sb.cdp.sleep(step),
+                    drain_step=_drain_sb_cdp,
                     network_tracker=net_tracker,
                     eval_ready_state=_eval_sb_ready_state,
                     load_cap_ms=max(1, rem_load_ms),

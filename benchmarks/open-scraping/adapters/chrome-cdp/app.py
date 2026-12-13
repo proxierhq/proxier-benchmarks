@@ -573,6 +573,18 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             cdp.main_frame_id = str(nav_res["frameId"])
 
         # Shared readiness policy: capped load wait (LOAD_CAP_MS) + network-quiet settle (SETTLE_QUIET_MS / SETTLE_CAP_MS).
+        def _drain_chrome_cdp(step: float) -> None:
+            if not cdp.load_fired:
+                cdp.drain_events(
+                    time.monotonic() + step,
+                    stop_predicate=lambda: cdp.load_fired,
+                )
+            else:
+                cdp.drain_events(
+                    time.monotonic() + step,
+                    stop_predicate=lambda: cdp.network_tracker.is_quiet(),
+                )
+
         rem_load_ms = int((load_deadline - time.monotonic()) * 1000)
         if not cdp.load_fired and rem_load_ms <= 0:
             load_capped = True
@@ -581,7 +593,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 hard_deadline=deadline,
                 timeout_sec=timeout_sec,
                 is_loaded=lambda: cdp.load_fired,
-                drain_step=lambda step: cdp.drain_events(time.monotonic() + step),
+                drain_step=_drain_chrome_cdp,
                 network_tracker=cdp.network_tracker,
                 load_cap_ms=max(1, rem_load_ms),
             )

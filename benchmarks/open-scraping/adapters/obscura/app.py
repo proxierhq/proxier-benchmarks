@@ -875,6 +875,24 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             )
 
         # Shared readiness policy: capped load wait (LOAD_CAP_MS) + network-quiet settle (SETTLE_QUIET_MS / SETTLE_CAP_MS).
+        def _is_obscura_idle() -> bool:
+            return (
+                (bool(cdp.loading_failed_error) and cdp.main_status <= 0)
+                or (cdp.network_idle_fired and cdp.network_tracker.inflight_count == 0)
+            )
+
+        def _drain_obscura_cdp(step: float) -> None:
+            if not (cdp.load_fired or bool(cdp.loading_failed_error)):
+                cdp.drain_until(
+                    time.monotonic() + step,
+                    stop_predicate=lambda: cdp.load_fired or bool(cdp.loading_failed_error),
+                )
+            else:
+                cdp.drain_until(
+                    time.monotonic() + step,
+                    stop_predicate=lambda: _is_obscura_idle() or cdp.network_tracker.is_quiet(),
+                )
+
         rem_load_ms = int((nav_deadline - time.monotonic()) * 1000)
         if not (cdp.load_fired or bool(cdp.loading_failed_error)) and rem_load_ms <= 0:
             load_capped = True
@@ -883,12 +901,9 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 hard_deadline=deadline,
                 timeout_sec=timeout_sec,
                 is_loaded=lambda: cdp.load_fired or bool(cdp.loading_failed_error),
-                drain_step=lambda step: cdp.drain_until(time.monotonic() + step),
+                drain_step=_drain_obscura_cdp,
                 network_tracker=cdp.network_tracker,
-                is_network_idle=lambda: (
-                    (bool(cdp.loading_failed_error) and cdp.main_status <= 0)
-                    or (cdp.network_idle_fired and cdp.network_tracker.inflight_count == 0)
-                ),
+                is_network_idle=_is_obscura_idle,
                 load_cap_ms=max(1, rem_load_ms),
             )
 

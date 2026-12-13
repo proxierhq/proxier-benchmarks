@@ -440,15 +440,17 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         except asyncio.TimeoutError:
             nav_timed_out = True
             cur_status = int(captured["status"] or 0)
-            cur_url = str(
-                captured.get("url")
-                or getattr(getattr(page, "target", None), "url", "")
+            tab_url = str(
+                getattr(getattr(page, "target", None), "url", "")
                 or getattr(page, "url", "")
                 or ""
             ).strip().lower()
+            cap_url = str(captured.get("url") or "").strip().lower()
+            cur_url = tab_url or cap_url
             is_committed = (
                 bool(cur_url)
                 and cur_url != "about:blank"
+                and (not tab_url or tab_url != "about:blank")
                 and cur_status > 0
                 and not (300 <= cur_status < 400)
             )
@@ -463,7 +465,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             return str(raw_state) if isinstance(raw_state, str) else None
 
         # Shared readiness policy: capped load/readyState wait (LOAD_CAP_MS) + network-quiet settle.
-        if nav_timed_out:
+        if nav_timed_out and not load_state["fired"]:
             load_capped = True
         else:
             rem_load_ms = int((nav_deadline - time.monotonic()) * 1000)

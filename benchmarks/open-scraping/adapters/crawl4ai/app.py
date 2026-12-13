@@ -29,6 +29,7 @@ from _shared.py_runtime import (
     compute_settle_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
+    is_timeout_error,
     looks_like_challenge,
     parse_proxy_url,
     read_rendered_snapshot_async,
@@ -68,6 +69,8 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         "hook_screenshot": None,
         "hook_screenshot_attempted": False,
         "load_capped": False,
+        "load_finished": False,
+        "after_goto_ran": False,
         "nav_deadline": 0.0,
     }
 
@@ -113,6 +116,7 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         state = tracker_holder.get("tracker")
         if state is None:
             return page
+        tracker_holder["after_goto_ran"] = True
         load_timed_out = False
         nav_dl = float(tracker_holder.get("nav_deadline") or 0.0)
         if nav_dl > 0.0:
@@ -124,8 +128,11 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         elif hasattr(page, "wait_for_load_state"):
             try:
                 await page.wait_for_load_state("load", timeout=load_budget_ms)
+                tracker_holder["load_finished"] = True
             except Exception:
                 load_timed_out = True
+        else:
+            tracker_holder["load_finished"] = True
         tracker_holder["load_capped"] = load_timed_out
         if not load_timed_out:
             net_tracker = state.get("network_tracker")
@@ -264,6 +271,16 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             screenshot=False,
             verbose=False,
         )
+        def _is_committed_snap(s: Any) -> bool:
+            if not isinstance(s, dict):
+                return False
+            snap_url = str(s.get("url") or s.get("tracker_url") or "").strip().lower()
+            if not snap_url or snap_url == "about:blank":
+                return False
+            snap_status = int(s.get("status") or 0)
+            snap_html = str(s.get("html") or "")
+            return (snap_status > 0 and not (300 <= snap_status < 400)) or len(snap_html) >= 200
+
         try:
             result = await asyncio.wait_for(
                 crawler.arun(url=req.url, config=run_config),
@@ -272,15 +289,16 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         except asyncio.TimeoutError:
             arun_timed_out = True
             has_rescued_snap = any(
-                isinstance(s, dict) and (bool(str(s.get("html") or "").strip()) or int(s.get("status") or 0) > 0)
+                _is_committed_snap(s)
                 for s in (tracker_holder.get("return_snap"), tracker_holder.get("after_goto_snap"))
             )
             if not has_rescued_snap:
                 raise
-            tracker_holder["load_capped"] = True
+            if not tracker_holder.get("load_finished"):
+                tracker_holder["load_capped"] = True
         if not arun_timed_out and time.monotonic() > deadline:
             has_rescued_snap = any(
-                isinstance(s, dict) and (bool(str(s.get("html") or "").strip()) or int(s.get("status") or 0) > 0)
+                _is_committed_snap(s)
                 for s in (tracker_holder.get("return_snap"), tracker_holder.get("after_goto_snap"))
             )
             if not has_rescued_snap:
@@ -420,17 +438,33 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                 screenshot_bytes = None
 
     # Crawl4AI sets success=False when its built-in anti-bot heuristic sees a 403/429/WAF page
-    # even though the HTTP response and HTML were cleanly captured. Always hand captured HTTP
-    # responses/HTML to the benchmark verdict engine instead of reporting a harness scrape_error.
-    if result is not None and not getattr(result, "success", False) and final_status <= 0 and not html_text.strip():
+    # even though the HTTP response and HTML were cleanly captured, OR when page.goto() times out
+    # before after_goto runs. Hand real captured documents to the verdict engine, but surface
+    # empty/uncommitted goto timeouts and failures as harness errors rather than blank HTTP 200s.
+    if result is not None and not getattr(result, "success", False):
         err_msg = str(getattr(result, "error_message", "") or "crawl4ai scrape failed")
-        err_kind = classify_error_kind(RuntimeError(err_msg))
-        return ScrapeResult(
-            http_status=0,
-            final_url=final_url,
-            error_kind=err_kind,
-            error_message=err_msg,
+        err_is_timeout = is_timeout_error(RuntimeError(err_msg))
+        has_committed_doc = (
+            bool(html_text.strip())
+            and bool(final_url.strip())
+            and final_url.strip().lower() != "about:blank"
+            and ((final_status > 0 and not (300 <= final_status < 400)) or len(html_text) >= 200)
         )
+        if not has_committed_doc and (
+            final_status <= 0
+            or err_is_timeout
+            or not tracker_holder.get("after_goto_ran")
+            or (300 <= final_status < 400)
+        ):
+            err_kind = classify_error_kind(RuntimeError(err_msg))
+            return ScrapeResult(
+                http_status=0,
+                final_url=final_url,
+                error_kind=err_kind,
+                error_message=err_msg,
+            )
+        if err_is_timeout and not tracker_holder.get("load_finished"):
+            tracker_holder["load_capped"] = True
 
     return ScrapeResult(
         http_status=final_status,

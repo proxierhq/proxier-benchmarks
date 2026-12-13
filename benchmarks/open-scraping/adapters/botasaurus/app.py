@@ -536,6 +536,29 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         nav_deadline = min(deadline, time.monotonic() + nav_timeout)
         nav_timed_out = False
         nav_fn = getattr(driver, "google_get", None)
+
+        # In botasaurus-driver 4.0.101, google_get(timeout=...) only bounds post-navigate
+        # readyState polling while tab.send(Page.navigate) defaults to a 200s wait. Wrap
+        # tab.send temporarily during navigation so every CDP command obeys nav_deadline.
+        orig_tab_send = getattr(tab, "send", None) if tab is not None else None
+        if tab is not None and callable(orig_tab_send):
+            def _bounded_tab_send(*args: Any, **kwargs: Any) -> Any:
+                rem_send = nav_deadline - time.monotonic()
+                if rem_send <= 0.05:
+                    raise TimeoutError("botasaurus navigation exceeded load_cap_ms")
+                if len(args) >= 4:
+                    args_list = list(args)
+                    req_t = args_list[3]
+                    if req_t is None or float(req_t) > rem_send:
+                        args_list[3] = rem_send
+                    return orig_tab_send(*args_list, **kwargs)
+                req_t = kwargs.get("timeout")
+                if req_t is None or float(req_t) > rem_send:
+                    kwargs["timeout"] = rem_send
+                return orig_tab_send(*args, **kwargs)
+
+            tab.send = _bounded_tab_send
+
         try:
             if callable(nav_fn):
                 nav_fn(req.url, bypass_cloudflare=False, timeout=nav_timeout)
@@ -562,6 +585,9 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             )
             if not is_committed:
                 raise
+        finally:
+            if tab is not None and callable(orig_tab_send):
+                tab.send = orig_tab_send
 
         def _eval_bota_ready_state(rem_sec: float) -> str | None:
             try:
@@ -572,7 +598,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 return str(res) if isinstance(res, str) else None
 
         # Shared readiness policy: capped load/readyState wait (LOAD_CAP_MS) + network-quiet settle.
-        if nav_timed_out:
+        if nav_timed_out and not load_state["fired"]:
             load_capped = True
         else:
             rem_load_ms = int((nav_deadline - time.monotonic()) * 1000)
