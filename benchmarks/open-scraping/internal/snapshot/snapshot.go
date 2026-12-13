@@ -17,6 +17,10 @@ const (
 	// SchemaVersion is the current daily snapshot JSON schema version.
 	SchemaVersion = 1
 
+	// MethodologyVersion identifies the benchmark execution and readiness methodology.
+	// v1.1 introduces the unified page-load readiness, settle, and lifecycle timing policy.
+	MethodologyVersion = "1.1"
+
 	// DefaultRetentionDays is the rolling retention window for daily snapshots.
 	DefaultRetentionDays = 30
 
@@ -53,8 +57,9 @@ type AttemptRecord struct {
 
 // DailySnapshot is the canonical compact JSON format written to benchmarks/open-scraping/results/daily/YYYY-MM-DD.json.
 type DailySnapshot struct {
-	SchemaVersion   int                `json:"schema_version"`
-	RunID           string             `json:"run_id"`
+	SchemaVersion      int                `json:"schema_version"`
+	MethodologyVersion string             `json:"methodology_version,omitempty"`
+	RunID              string             `json:"run_id"`
 	Date            string             `json:"date"`
 	RunnerLocation  string             `json:"runner_location"`
 	JudgeMode       string             `json:"judge_mode"`
@@ -70,6 +75,9 @@ func (s DailySnapshot) Normalize() DailySnapshot {
 	out := s
 	if out.SchemaVersion <= 0 {
 		out.SchemaVersion = SchemaVersion
+	}
+	if strings.TrimSpace(out.MethodologyVersion) == "" {
+		out.MethodologyVersion = MethodologyVersion
 	}
 	if !out.CompletedAt.IsZero() {
 		out.CompletedAt = out.CompletedAt.UTC()

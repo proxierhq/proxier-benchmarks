@@ -120,6 +120,9 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 	if decoded.SchemaVersion != SchemaVersion {
 		t.Errorf("schema_version = %d, want %d", decoded.SchemaVersion, SchemaVersion)
 	}
+	if decoded.MethodologyVersion != MethodologyVersion {
+		t.Errorf("methodology_version = %q, want %q", decoded.MethodologyVersion, MethodologyVersion)
+	}
 	if decoded.Date != "2026-05-31" {
 		t.Errorf("date = %q, want 2026-05-31", decoded.Date)
 	}
