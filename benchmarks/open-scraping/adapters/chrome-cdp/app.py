@@ -18,11 +18,13 @@ from urllib.request import urlopen
 import websocket
 
 from _shared.py_runtime import (
+    CDPNetworkIdleTracker,
     CHALLENGE_SETTLE_MAX_SEC,
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
     classify_error_kind,
+    compute_load_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
     is_navigation_in_flight_error,
@@ -32,6 +34,7 @@ from _shared.py_runtime import (
     resolve_command_version,
     scrub_proxy_credentials,
     serve_adapter,
+    wait_for_cdp_readiness_sync,
 )
 
 CHROMIUM_BIN = os.environ.get("CHROMIUM_BIN", "/usr/bin/chromium")
@@ -119,6 +122,7 @@ class _CDPSession:
         self._doc_responses_by_url: dict[str, tuple[int, dict[str, Any]]] = {}
         self.load_fired: bool = False
         self.dom_ready_fired: bool = False
+        self.network_tracker = CDPNetworkIdleTracker()
 
     def send(self, method: str, params: dict[str, Any] | None = None) -> int:
         msg_id = self._next_id
@@ -211,6 +215,10 @@ class _CDPSession:
             self.dom_ready_fired = True
         elif method == "Page.loadEventFired":
             self.load_fired = True
+        elif method == "Network.requestWillBeSent":
+            self.network_tracker.on_request_started(str(params.get("requestId") or ""))
+        elif method in ("Network.loadingFinished", "Network.loadingFailed"):
+            self.network_tracker.on_request_finished(str(params.get("requestId") or ""))
         elif method == "Fetch.requestPaused":
             req_id = params.get("requestId")
             if req_id:
@@ -545,12 +553,11 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         if proxy_auth is not None:
             cdp.call("Fetch.enable", {"handleAuthRequests": True}, timeout_sec=5.0)
 
-        reserve_sec = min(2.0, timeout_sec * 0.15)
-        nav_deadline = min(deadline, max(time.monotonic(), deadline - reserve_sec))
-        nav_budget = nav_deadline - time.monotonic()
-        if nav_budget <= 0:
+        load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
+        if load_budget_ms <= 0:
             raise TimeoutError("chrome-cdp scrape exceeded timeout_ms before navigation")
-        nav_res = cdp.call("Page.navigate", {"url": req.url}, timeout_sec=nav_budget)
+        load_deadline = min(deadline, time.monotonic() + load_budget_ms / 1000.0)
+        nav_res = cdp.call("Page.navigate", {"url": req.url}, timeout_sec=load_budget_ms / 1000.0)
         if nav_res.get("errorText"):
             err_txt = str(nav_res["errorText"])
             err_kind = classify_error_kind(RuntimeError(err_txt))
@@ -564,16 +571,36 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             )
         if nav_res.get("frameId"):
             cdp.main_frame_id = str(nav_res["frameId"])
-        cdp.wait_for_load(nav_deadline)
 
-        # Brief post-load settle while servicing CDP/Fetch events.
-        post_load_end = min(deadline - 1.5, time.monotonic() + 1.5)
-        if post_load_end > time.monotonic():
-            cdp.drain_events(post_load_end)
+        # Shared readiness policy: capped load wait (LOAD_CAP_MS) + network-quiet settle (SETTLE_QUIET_MS / SETTLE_CAP_MS).
+        def _drain_chrome_cdp(step: float) -> None:
+            if not cdp.load_fired:
+                cdp.drain_events(
+                    time.monotonic() + step,
+                    stop_predicate=lambda: cdp.load_fired,
+                )
+            else:
+                cdp.drain_events(
+                    time.monotonic() + step,
+                    stop_predicate=lambda: cdp.network_tracker.is_quiet(),
+                )
+
+        rem_load_ms = int((load_deadline - time.monotonic()) * 1000)
+        if not cdp.load_fired and rem_load_ms <= 0:
+            load_capped = True
+        else:
+            load_capped = wait_for_cdp_readiness_sync(
+                hard_deadline=deadline,
+                timeout_sec=timeout_sec,
+                is_loaded=lambda: cdp.load_fired,
+                drain_step=_drain_chrome_cdp,
+                network_tracker=cdp.network_tracker,
+                load_cap_ms=max(1, rem_load_ms),
+            )
 
         snap = _read_cdp_snapshot(cdp, deadline)
 
-        # Bounded challenge-settle loop (up to 12s within timeout_ms) while servicing Fetch/Network events.
+        # Bounded challenge-settle loop (CHALLENGE_SETTLE_MAX_SEC) while servicing Fetch/Network events.
         reserve_sec = min(2.0, timeout_sec * 0.15)
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
         while time.monotonic() < settle_deadline and looks_like_challenge(
@@ -621,6 +648,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
             headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,
+            load_capped=load_capped,
         )
     finally:
         if ws is not None:

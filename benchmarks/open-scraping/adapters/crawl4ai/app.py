@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
+import sys
 import time
 from typing import Any
 
@@ -17,19 +19,25 @@ except Exception:
     AsyncPlaywrightCrawlerStrategy = None  # type: ignore[assignment]
 
 from _shared.py_runtime import (
+    CDPNetworkIdleTracker,
     CHALLENGE_SETTLE_MAX_SEC,
     ScrapeRequest,
     ScrapeResult,
-    _compute_goto_timeout_ms,
     attach_main_frame_response_tracker,
     classify_error_kind,
+    compute_load_timeout_ms,
+    compute_settle_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
+    is_timeout_error,
     looks_like_challenge,
     parse_proxy_url,
     read_rendered_snapshot_async,
     resolve_package_version,
+    run_scrape_in_subprocess,
+    run_worker_cli,
     serve_adapter,
+    wait_for_cdp_readiness_async,
 )
 
 
@@ -60,6 +68,10 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         "return_hook_url": "",
         "hook_screenshot": None,
         "hook_screenshot_attempted": False,
+        "load_capped": False,
+        "load_finished": False,
+        "after_goto_ran": False,
+        "nav_deadline": 0.0,
     }
 
     async def _snapshot_page_and_tracker(
@@ -104,19 +116,41 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         state = tracker_holder.get("tracker")
         if state is None:
             return page
+        tracker_holder["after_goto_ran"] = True
         load_timed_out = False
-        load_budget_ms = _compute_goto_timeout_ms(deadline, timeout_sec)
-        if load_budget_ms > 200 and hasattr(page, "wait_for_load_state"):
+        nav_dl = float(tracker_holder.get("nav_deadline") or 0.0)
+        if nav_dl > 0.0:
+            load_budget_ms = int((nav_dl - time.monotonic()) * 1000)
+        else:
+            load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
+        if load_budget_ms <= 0:
+            load_timed_out = True
+        elif hasattr(page, "wait_for_load_state"):
             try:
                 await page.wait_for_load_state("load", timeout=load_budget_ms)
+                tracker_holder["load_finished"] = True
             except Exception:
                 load_timed_out = True
-        rem_ms = int((deadline - time.monotonic()) * 1000)
-        if not load_timed_out and rem_ms > 1500 and hasattr(page, "wait_for_load_state"):
-            try:
-                await page.wait_for_load_state("networkidle", timeout=min(3000, max(500, rem_ms // 4)))
-            except Exception:
-                pass
+        else:
+            tracker_holder["load_finished"] = True
+        tracker_holder["load_capped"] = load_timed_out
+        if not load_timed_out:
+            net_tracker = state.get("network_tracker")
+            if state.get("request_listeners_attached") and isinstance(net_tracker, CDPNetworkIdleTracker):
+                await wait_for_cdp_readiness_async(
+                    hard_deadline=deadline,
+                    timeout_sec=timeout_sec,
+                    is_loaded=lambda: True,
+                    wait_step=asyncio.sleep,
+                    network_tracker=net_tracker,
+                )
+            elif hasattr(page, "wait_for_load_state"):
+                settle_ms = compute_settle_timeout_ms(deadline)
+                if settle_ms > 0:
+                    try:
+                        await page.wait_for_load_state("networkidle", timeout=settle_ms)
+                    except Exception:
+                        pass
         snap = await _snapshot_page_and_tracker(page, state, response, retries=3)
         if snap is None:
             return page
@@ -225,18 +259,36 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
             raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
         await asyncio.wait_for(crawler.start(), timeout=rem_start)
         rem_arun = deadline - time.monotonic()
-        nav_timeout_ms = _compute_goto_timeout_ms(deadline, timeout_sec)
+        nav_timeout_ms = compute_load_timeout_ms(deadline, timeout_sec)
         if rem_arun <= 0 or nav_timeout_ms <= 0:
             raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
-        delay_return_sec = min(0.5, max(0.0, rem_arun * 0.1)) if rem_arun > 1.0 else 0.0
+        tracker_holder["nav_deadline"] = min(deadline, time.monotonic() + nav_timeout_ms / 1000.0)
         run_config = CrawlerRunConfig(
             cache_mode=CacheMode.BYPASS,
             wait_until="domcontentloaded",
             page_timeout=nav_timeout_ms,
-            delay_before_return_html=delay_return_sec,
+            delay_before_return_html=0.0,
             screenshot=False,
             verbose=False,
         )
+        def _is_committed_snap(s: Any) -> bool:
+            if not isinstance(s, dict):
+                return False
+            snap_url = str(s.get("url") or s.get("tracker_url") or "").strip().lower()
+            if not snap_url or snap_url == "about:blank":
+                return False
+            snap_status = int(s.get("status") or 0)
+            if 300 <= snap_status < 400:
+                return False
+            snap_html = str(s.get("html") or "")
+            return snap_status > 0 or len(snap_html) >= 200
+
+        def _prune_uncommitted_return_snap() -> None:
+            if tracker_holder.get("return_snap") is not None and not _is_committed_snap(
+                tracker_holder.get("return_snap")
+            ):
+                tracker_holder["return_snap"] = None
+
         try:
             result = await asyncio.wait_for(
                 crawler.arun(url=req.url, config=run_config),
@@ -245,18 +297,22 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         except asyncio.TimeoutError:
             arun_timed_out = True
             has_rescued_snap = any(
-                isinstance(s, dict) and (bool(str(s.get("html") or "").strip()) or int(s.get("status") or 0) > 0)
+                _is_committed_snap(s)
                 for s in (tracker_holder.get("return_snap"), tracker_holder.get("after_goto_snap"))
             )
             if not has_rescued_snap:
                 raise
+            _prune_uncommitted_return_snap()
+            if not tracker_holder.get("load_finished"):
+                tracker_holder["load_capped"] = True
         if not arun_timed_out and time.monotonic() > deadline:
             has_rescued_snap = any(
-                isinstance(s, dict) and (bool(str(s.get("html") or "").strip()) or int(s.get("status") or 0) > 0)
+                _is_committed_snap(s)
                 for s in (tracker_holder.get("return_snap"), tracker_holder.get("after_goto_snap"))
             )
             if not has_rescued_snap:
                 raise asyncio.TimeoutError("crawl4ai scrape exceeded timeout_ms")
+            _prune_uncommitted_return_snap()
     finally:
         try:
             await crawler.close()
@@ -392,17 +448,34 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
                 screenshot_bytes = None
 
     # Crawl4AI sets success=False when its built-in anti-bot heuristic sees a 403/429/WAF page
-    # even though the HTTP response and HTML were cleanly captured. Always hand captured HTTP
-    # responses/HTML to the benchmark verdict engine instead of reporting a harness scrape_error.
-    if result is not None and not getattr(result, "success", False) and final_status <= 0 and not html_text.strip():
+    # even though the HTTP response and HTML were cleanly captured, OR when page.goto() times out
+    # before after_goto runs. Hand real captured documents to the verdict engine, but surface
+    # empty/uncommitted goto timeouts and failures as harness errors rather than blank HTTP 200s.
+    if result is not None and not getattr(result, "success", False):
         err_msg = str(getattr(result, "error_message", "") or "crawl4ai scrape failed")
-        err_kind = classify_error_kind(RuntimeError(err_msg))
-        return ScrapeResult(
-            http_status=0,
-            final_url=final_url,
-            error_kind=err_kind,
-            error_message=err_msg,
+        err_is_timeout = is_timeout_error(RuntimeError(err_msg))
+        has_committed_doc = (
+            bool(html_text.strip())
+            and bool(final_url.strip())
+            and final_url.strip().lower() != "about:blank"
+            and not (300 <= final_status < 400)
+            and (final_status > 0 or len(html_text) >= 200)
         )
+        if not has_committed_doc and (
+            final_status <= 0
+            or err_is_timeout
+            or not tracker_holder.get("after_goto_ran")
+            or (300 <= final_status < 400)
+        ):
+            err_kind = classify_error_kind(RuntimeError(err_msg))
+            return ScrapeResult(
+                http_status=0,
+                final_url=final_url,
+                error_kind=err_kind,
+                error_message=err_msg,
+            )
+        if err_is_timeout and not tracker_holder.get("load_finished"):
+            tracker_holder["load_capped"] = True
 
     return ScrapeResult(
         http_status=final_status,
@@ -416,12 +489,26 @@ async def _scrape_async(req: ScrapeRequest) -> ScrapeResult:
         headers_subset=headers_subset,
         html=html_text,
         screenshot_bytes=screenshot_bytes,
+        load_capped=bool(tracker_holder.get("load_capped", False)),
     )
 
 
-def scrape(req: ScrapeRequest) -> ScrapeResult:
+def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     return asyncio.run(_scrape_async(req))
 
 
+def scrape(req: ScrapeRequest) -> ScrapeResult:
+    # Run each Crawl4AI scrape in an isolated session process group so cold launch,
+    # scrape, and teardown are cleanly bounded and measured inside timing_ms.
+    return run_scrape_in_subprocess(
+        os.path.abspath(__file__),
+        req,
+        adapter_slug="crawl4ai",
+        grace_sec=8.0,
+    )
+
+
 if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        raise SystemExit(run_worker_cli(_scrape_in_worker))
     serve_adapter("crawl4ai", scrape, supports_screenshots=True, tool_version=resolve_package_version("crawl4ai"))

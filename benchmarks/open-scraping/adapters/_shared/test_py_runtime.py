@@ -1008,6 +1008,7 @@ if __name__ == "__main__":
 
             res = mod._scrape_in_worker(ScrapeRequest(url="https://example.com/slow-asset", timeout_ms=5000))
             self.assertEqual(res.http_status, 200)
+            self.assertTrue(res.load_capped)
             self.assertNotIn("cf-mitigated", res.headers_subset)
             self.assertEqual(res.title, "DCL Rescued")
             self.assertIn("Catalog", res.html)
@@ -1571,7 +1572,23 @@ if __name__ == "__main__":
             zd_page = FakeZDPage()
             zd_cap = {"status": 200, "headers": {"content-type": "text/html"}, "url": "https://example.com/zd", "nav_seq": 1}
             zd_deadline = time.monotonic() + 5.0
-            asyncio.run(zd_mod._wait_for_document_ready(zd_page, zd_deadline, max_wait_sec=2.0))
+            self.assertFalse(hasattr(zd_mod, "_wait_for_document_ready"))
+            from _shared.py_runtime import wait_for_cdp_readiness_async
+
+            zd_capped = asyncio.run(
+                wait_for_cdp_readiness_async(
+                    hard_deadline=zd_deadline,
+                    timeout_sec=5.0,
+                    is_loaded=lambda: False,
+                    wait_step=asyncio.sleep,
+                    eval_ready_state=lambda _rem: zd_page.evaluate("document.readyState"),
+                    load_cap_ms=2000,
+                    settle_cap_ms=0,
+                    poll_step_sec=0.01,
+                    ready_state_interval_sec=0.01,
+                )
+            )
+            self.assertFalse(zd_capped)
             self.assertEqual(zd_page.ready_polls, 2)
 
             zd_pre = asyncio.run(zd_mod._read_zendriver_snapshot(zd_page, zd_cap, zd_deadline))
@@ -4549,6 +4566,1093 @@ if __name__ == "__main__":
                     max_challenge_settle_sec=0.0,
                 )
             )
+
+    def test_migrated_python_adapters_shared_readiness_policy(self) -> None:
+        import asyncio
+        import importlib.util
+        import sys
+        import types
+        from pathlib import Path
+        from _shared.py_runtime import LOAD_CAP_MS
+
+        # 1. chrome-cdp: _CDPSession tracks inflight CDP network requests.
+        cdp_mod = _load_chrome_cdp_module()
+        sess = cdp_mod._CDPSession(ws=object())
+        sess._handle_event({"method": "Network.requestWillBeSent", "params": {"requestId": "r1"}})
+        self.assertEqual(sess.network_tracker.inflight_count, 1)
+        sess._handle_event({"method": "Network.loadingFinished", "params": {"requestId": "r1"}})
+        self.assertEqual(sess.network_tracker.inflight_count, 0)
+        sess._handle_event({"method": "Network.requestWillBeSent", "params": {"requestId": "r2"}})
+        sess._handle_event({"method": "Network.loadingFailed", "params": {"requestId": "r2"}})
+        self.assertEqual(sess.network_tracker.inflight_count, 0)
+
+        # 2. obscura: _ObscuraCDPSession tracks inflight requests & preserves load_capped.
+        obs_path = Path(ADAPTERS_DIR) / "obscura" / "app.py"
+        obs_spec = importlib.util.spec_from_file_location("_test_obscura_readiness", obs_path)
+        assert obs_spec is not None and obs_spec.loader is not None
+        obs_mod = importlib.util.module_from_spec(obs_spec)
+        obs_spec.loader.exec_module(obs_mod)
+        obs_sess = obs_mod._ObscuraCDPSession(ws=object())
+        obs_sess._handle_event({"method": "Network.requestWillBeSent", "params": {"requestId": "o1"}})
+        self.assertEqual(obs_sess.network_tracker.inflight_count, 1)
+        obs_sess._handle_event({"method": "Network.loadingFailed", "params": {"requestId": "o1", "type": "Image"}})
+        self.assertEqual(obs_sess.network_tracker.inflight_count, 0)
+        obs_res = obs_mod._build_obscura_scrape_result(
+            {"html": "<html><body>ok</body></html>", "status": 200, "headers": {}, "title": "OK", "url": "https://example.com"},
+            ScrapeRequest(url="https://example.com", timeout_ms=5000),
+            load_capped=True,
+        )
+        self.assertTrue(obs_res.load_capped)
+
+        # 3. crawl4ai: delay_before_return_html is 0.0, load_capped propagates on load timeout,
+        # and scrape() delegates through subprocess worker.
+        seen_configs: list[dict[str, object]] = []
+        settle_called = {"networkidle": False}
+
+        class FakeCrawl4AIStrategy:
+            def __init__(self) -> None:
+                self.hooks: dict[str, object] = {}
+
+            def set_hook(self, name: str, fn: object) -> None:
+                self.hooks[name] = fn
+
+        class FakeCrawl4AICrawler:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                self.crawler_strategy = FakeCrawl4AIStrategy()
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def arun(self, url: str, config: dict[str, object]) -> object:
+                seen_configs.append(dict(config))
+                main_frame = object()
+                listeners: dict[str, list[object]] = {}
+
+                class FakeC4APage:
+                    def __init__(self) -> None:
+                        self.main_frame = main_frame
+                        self.url = url
+
+                    def on(self, ev: str, fn: object) -> None:
+                        listeners.setdefault(ev, []).append(fn)
+
+                    async def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:
+                        if state == "load":
+                            raise TimeoutError("load timed out")
+                        if state == "networkidle":
+                            settle_called["networkidle"] = True
+
+                    async def evaluate(self, _expr: str) -> dict[str, object]:
+                        body = "Crawl4AI rendered article body with plenty of visible text so challenge settle does not trigger."
+                        return {
+                            "html": f"<html><head><title>C4A Capped</title></head><body><main>{body}</main></body></html>",
+                            "innerText": body,
+                            "title": "C4A Capped",
+                            "url": url,
+                        }
+
+                page = FakeC4APage()
+                await self.crawler_strategy.hooks["before_goto"](page, None, url)  # type: ignore[operator]
+                resp = types.SimpleNamespace(
+                    status=200,
+                    headers={"content-type": "text/html"},
+                    url=url,
+                    frame=main_frame,
+                    request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                )
+                for fn in listeners.get("response", []):
+                    fn(resp)  # type: ignore[operator]
+                await self.crawler_strategy.hooks["after_goto"](page, None, url, resp)  # type: ignore[operator]
+                await self.crawler_strategy.hooks["before_return_html"](page, None)  # type: ignore[operator]
+                return types.SimpleNamespace(
+                    success=True,
+                    status_code=200,
+                    response_headers={"content-type": "text/html"},
+                    html="<html><head><title>C4A Capped</title></head><body><main>Body text</main></body></html>",
+                    metadata={"title": "C4A Capped"},
+                    redirected_url=url,
+                    url=url,
+                    screenshot=None,
+                )
+
+        c4a_stub = types.ModuleType("crawl4ai")
+        c4a_stub.AsyncWebCrawler = FakeCrawl4AICrawler  # type: ignore[attr-defined]
+        c4a_stub.BrowserConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        c4a_stub.CacheMode = types.SimpleNamespace(BYPASS="bypass")  # type: ignore[attr-defined]
+        c4a_stub.CrawlerRunConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        prev_c4a = sys.modules.get("crawl4ai")
+        sys.modules["crawl4ai"] = c4a_stub
+        try:
+            c4a_path = Path(ADAPTERS_DIR) / "crawl4ai" / "app.py"
+            c4a_spec = importlib.util.spec_from_file_location("_test_crawl4ai_readiness", c4a_path)
+            assert c4a_spec is not None and c4a_spec.loader is not None
+            c4a_mod = importlib.util.module_from_spec(c4a_spec)
+            c4a_spec.loader.exec_module(c4a_mod)
+
+            res = asyncio.run(
+                c4a_mod._scrape_async(ScrapeRequest(url="https://example.com/slow", timeout_ms=60000))
+            )
+            self.assertTrue(res.load_capped)
+            self.assertFalse(settle_called["networkidle"])
+            self.assertEqual(len(seen_configs), 1)
+            self.assertEqual(seen_configs[0]["delay_before_return_html"], 0.0)
+            self.assertLessEqual(int(seen_configs[0]["page_timeout"]), LOAD_CAP_MS)  # type: ignore[arg-type]
+            self.assertTrue(callable(getattr(c4a_mod, "_scrape_in_worker", None)))
+        finally:
+            if prev_c4a is None:
+                sys.modules.pop("crawl4ai", None)
+            else:
+                sys.modules["crawl4ai"] = prev_c4a
+
+        # 4. scrapling: caps session.fetch timeout to LOAD_CAP_MS even when req.timeout_ms is 60s.
+        seen_scrapling_timeouts: list[int] = []
+
+        class FakeCapStealthySession:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def __enter__(self) -> "FakeCapStealthySession":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def fetch(self, url: str, timeout: int = 30000) -> object:
+                seen_scrapling_timeouts.append(timeout)
+                return types.SimpleNamespace(
+                    status=200,
+                    url=url,
+                    headers={"content-type": "text/html"},
+                    body=b"<html><body>ok</body></html>",
+                    html_content="<html><body>ok</body></html>",
+                )
+
+        fake_scrapling = types.ModuleType("scrapling")
+        fake_fetchers = types.ModuleType("scrapling.fetchers")
+        fake_fetchers.StealthySession = FakeCapStealthySession  # type: ignore[attr-defined]
+        prev_scrapling = sys.modules.get("scrapling")
+        prev_fetchers = sys.modules.get("scrapling.fetchers")
+        sys.modules["scrapling"] = fake_scrapling
+        sys.modules["scrapling.fetchers"] = fake_fetchers
+        try:
+            sc_path = Path(ADAPTERS_DIR) / "scrapling" / "app.py"
+            sc_spec = importlib.util.spec_from_file_location("_test_scrapling_cap", sc_path)
+            assert sc_spec is not None and sc_spec.loader is not None
+            sc_mod = importlib.util.module_from_spec(sc_spec)
+            sc_spec.loader.exec_module(sc_mod)
+            sc_res = sc_mod._scrape_in_worker(ScrapeRequest(url="https://example.com/ok", timeout_ms=60000))
+            self.assertEqual(sc_res.http_status, 200)
+            self.assertFalse(sc_res.load_capped)
+            self.assertEqual(len(seen_scrapling_timeouts), 1)
+            self.assertLessEqual(seen_scrapling_timeouts[0], LOAD_CAP_MS)
+        finally:
+            if prev_scrapling is None:
+                sys.modules.pop("scrapling", None)
+            else:
+                sys.modules["scrapling"] = prev_scrapling
+            if prev_fetchers is None:
+                sys.modules.pop("scrapling.fetchers", None)
+            else:
+                sys.modules["scrapling.fetchers"] = prev_fetchers
+
+    def test_pr46_round1_readiness_regressions(self) -> None:
+        import asyncio
+        import importlib.util
+        import json
+        import sys
+        import types
+        from pathlib import Path
+        from _shared.py_runtime import LOAD_CAP_MS, wait_for_cdp_readiness_sync
+
+        # 1. Chrome CDP & Obscura: loadEventFired arriving inside final poll exits immediately (load_capped=False).
+        cdp_mod = _load_chrome_cdp_module()
+
+        class FakeDelayedLoadWS:
+            def __init__(self, delay_sec: float) -> None:
+                self._delay = delay_sec
+                self._sent = False
+                self._timeout = 0.25
+
+            def settimeout(self, t: float) -> None:
+                self._timeout = t
+
+            def recv(self) -> str:
+                if not self._sent:
+                    time.sleep(self._delay)
+                    self._sent = True
+                    return json.dumps({"method": "Page.loadEventFired", "params": {}})
+                time.sleep(min(self._timeout, 0.05))
+                raise cdp_mod.websocket.WebSocketTimeoutException("timed out")
+
+        cdp_sess = cdp_mod._CDPSession(ws=FakeDelayedLoadWS(0.015))
+        dl = time.monotonic() + 2.0
+        capped = wait_for_cdp_readiness_sync(
+            hard_deadline=dl,
+            timeout_sec=2.0,
+            is_loaded=lambda: cdp_sess.load_fired,
+            drain_step=lambda step: cdp_sess.drain_events(
+                time.monotonic() + step,
+                stop_predicate=(lambda: cdp_sess.load_fired) if not cdp_sess.load_fired else (lambda: cdp_sess.network_tracker.is_quiet()),
+            ),
+            network_tracker=cdp_sess.network_tracker,
+            load_cap_ms=50,
+            settle_cap_ms=0,
+            poll_step_sec=0.05,
+        )
+        self.assertTrue(cdp_sess.load_fired)
+        self.assertFalse(capped)
+
+        obs_path = Path(ADAPTERS_DIR) / "obscura" / "app.py"
+        obs_spec = importlib.util.spec_from_file_location("_test_obscura_r1", obs_path)
+        assert obs_spec is not None and obs_spec.loader is not None
+        obs_mod = importlib.util.module_from_spec(obs_spec)
+        obs_spec.loader.exec_module(obs_mod)
+
+        class FakeObscuraWS:
+            def __init__(self, delay_sec: float) -> None:
+                self._delay = delay_sec
+                self._sent = False
+
+            def recv_json(self, deadline: float) -> dict[str, object]:
+                if not self._sent:
+                    time.sleep(self._delay)
+                    self._sent = True
+                    return {"method": "Page.loadEventFired", "params": {}}
+                rem = deadline - time.monotonic()
+                if rem > 0:
+                    time.sleep(min(rem, 0.05))
+                raise TimeoutError("poll timeout")
+
+        obs_sess = obs_mod._ObscuraCDPSession(ws=FakeObscuraWS(0.015))
+        obs_capped = wait_for_cdp_readiness_sync(
+            hard_deadline=time.monotonic() + 2.0,
+            timeout_sec=2.0,
+            is_loaded=lambda: obs_sess.load_fired,
+            drain_step=lambda step: obs_sess.drain_until(
+                time.monotonic() + step,
+                stop_predicate=(lambda: obs_sess.load_fired) if not obs_sess.load_fired else (lambda: obs_sess.network_tracker.is_quiet()),
+            ),
+            network_tracker=obs_sess.network_tracker,
+            load_cap_ms=50,
+            settle_cap_ms=0,
+            poll_step_sec=0.05,
+        )
+        self.assertTrue(obs_sess.load_fired)
+        self.assertFalse(obs_capped)
+
+        # 2. Scrapling: timeout AFTER load event fired returns load_capped=False on rescued snapshot.
+        class _ScFrame:
+            pass
+
+        class _ScReq:
+            def is_navigation_request(self) -> bool:
+                return True
+
+        class _ScResp:
+            def __init__(self, status: int, url: str, frame: object) -> None:
+                self.status = status
+                self.headers = {"content-type": "text/html"}
+                self.url = url
+                self.frame = frame
+                self.request = _ScReq()
+
+        class _ScPage:
+            def __init__(self, url: str) -> None:
+                self.main_frame = _ScFrame()
+                self.url = url
+                self._listeners: dict[str, list[object]] = {}
+
+            def on(self, ev: str, fn: object) -> None:
+                self._listeners.setdefault(ev, []).append(fn)
+
+            def emit(self, ev: str, *args: object) -> None:
+                for fn in self._listeners.get(ev, []):
+                    fn(*args)  # type: ignore[operator]
+
+            def content(self) -> str:
+                return "<html><head><title>Loaded</title></head><body>" + ("content " * 50) + "</body></html>"
+
+            def title(self) -> str:
+                return "Loaded"
+
+        class _ScPostLoadTimeoutSession:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def __enter__(self) -> "_ScPostLoadTimeoutSession":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def fetch(self, url: str, timeout: int = 30000) -> object:
+                page = _ScPage(url)
+                self.kwargs["page_setup"](page)  # type: ignore[operator]
+                page.emit("response", _ScResp(200, url, page.main_frame))
+                page.emit("domcontentloaded")
+                page.emit("load")
+                # Timeout happens AFTER load (e.g. during post-load Cloudflare solve wait).
+                raise TimeoutError("post-load solve timeout")
+
+        fake_sc = types.ModuleType("scrapling")
+        fake_sc_f = types.ModuleType("scrapling.fetchers")
+        fake_sc_f.StealthySession = _ScPostLoadTimeoutSession  # type: ignore[attr-defined]
+        prev_sc = sys.modules.get("scrapling")
+        prev_sc_f = sys.modules.get("scrapling.fetchers")
+        sys.modules["scrapling"] = fake_sc
+        sys.modules["scrapling.fetchers"] = fake_sc_f
+        try:
+            sc_path = Path(ADAPTERS_DIR) / "scrapling" / "app.py"
+            sc_spec = importlib.util.spec_from_file_location("_test_scrapling_r1", sc_path)
+            assert sc_spec is not None and sc_spec.loader is not None
+            sc_mod = importlib.util.module_from_spec(sc_spec)
+            sc_spec.loader.exec_module(sc_mod)
+            sc_res = sc_mod._scrape_in_worker(ScrapeRequest(url="https://example.com/loaded", timeout_ms=5000))
+            self.assertEqual(sc_res.http_status, 200)
+            self.assertFalse(sc_res.load_capped)
+        finally:
+            if prev_sc is None:
+                sys.modules.pop("scrapling", None)
+            else:
+                sys.modules["scrapling"] = prev_sc
+            if prev_sc_f is None:
+                sys.modules.pop("scrapling.fetchers", None)
+            else:
+                sys.modules["scrapling.fetchers"] = prev_sc_f
+
+        # 3. Crawl4AI: (a) goto timeout returning success=False before after_goto with tracked 200
+        # returns timeout error (not blank 200); (b) outer arun() timeout AFTER load finished
+        # keeps load_capped=False.
+        c4a_case = {"mode": "goto_failed_before_after_goto"}
+
+        class _C4AStrategy:
+            def __init__(self) -> None:
+                self.hooks: dict[str, object] = {}
+
+            def set_hook(self, name: str, fn: object) -> None:
+                self.hooks[name] = fn
+
+        class _C4ACrawler:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                self.crawler_strategy = _C4AStrategy()
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def arun(self, url: str, config: dict[str, object]) -> object:
+                main_frame = object()
+                listeners: dict[str, list[object]] = {}
+
+                class _Page:
+                    def __init__(self) -> None:
+                        self.main_frame = main_frame
+                        self.url = url
+
+                    def on(self, ev: str, fn: object) -> None:
+                        listeners.setdefault(ev, []).append(fn)
+
+                    async def wait_for_load_state(self, state: str, timeout: int = 1000) -> None:
+                        return None
+
+                    async def evaluate(self, _expr: str) -> dict[str, object]:
+                        body = "Loaded article body with enough rendered content to satisfy challenge checks."
+                        return {
+                            "html": f"<html><head><title>Loaded</title></head><body><main>{body}</main></body></html>",
+                            "innerText": body,
+                            "title": "Loaded",
+                            "url": url,
+                        }
+
+                page = _Page()
+                await self.crawler_strategy.hooks["before_goto"](page, None, url)  # type: ignore[operator]
+                resp = types.SimpleNamespace(
+                    status=200,
+                    headers={"content-type": "text/html"},
+                    url=url,
+                    frame=main_frame,
+                    request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                )
+                for fn in listeners.get("response", []):
+                    fn(resp)  # type: ignore[operator]
+                if c4a_case["mode"] == "goto_failed_before_after_goto":
+                    return types.SimpleNamespace(
+                        success=False,
+                        error_message="Page.goto: Timeout 25000ms exceeded.",
+                        status_code=200,
+                        response_headers={"content-type": "text/html"},
+                        html="",
+                        metadata={},
+                        redirected_url="",
+                        url=url,
+                        screenshot=None,
+                    )
+                await self.crawler_strategy.hooks["after_goto"](page, None, url, resp)  # type: ignore[operator]
+                raise asyncio.TimeoutError("outer arun timed out after load")
+
+        c4a_stub = types.ModuleType("crawl4ai")
+        c4a_stub.AsyncWebCrawler = _C4ACrawler  # type: ignore[attr-defined]
+        c4a_stub.BrowserConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        c4a_stub.CacheMode = types.SimpleNamespace(BYPASS="bypass")  # type: ignore[attr-defined]
+        c4a_stub.CrawlerRunConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        prev_c4a = sys.modules.get("crawl4ai")
+        sys.modules["crawl4ai"] = c4a_stub
+        try:
+            c4a_path = Path(ADAPTERS_DIR) / "crawl4ai" / "app.py"
+            c4a_spec = importlib.util.spec_from_file_location("_test_crawl4ai_r1", c4a_path)
+            assert c4a_spec is not None and c4a_spec.loader is not None
+            c4a_mod = importlib.util.module_from_spec(c4a_spec)
+            c4a_spec.loader.exec_module(c4a_mod)
+
+            r_goto_fail = asyncio.run(
+                c4a_mod._scrape_async(ScrapeRequest(url="https://example.com/slow", timeout_ms=5000))
+            )
+            self.assertEqual(r_goto_fail.http_status, 0)
+            self.assertEqual(r_goto_fail.error_kind, "timeout")
+
+            c4a_case["mode"] = "arun_timeout_after_load"
+            r_post_load = asyncio.run(
+                c4a_mod._scrape_async(ScrapeRequest(url="https://example.com/loaded", timeout_ms=5000))
+            )
+            self.assertEqual(r_post_load.http_status, 200)
+            self.assertFalse(r_post_load.load_capped)
+        finally:
+            if prev_c4a is None:
+                sys.modules.pop("crawl4ai", None)
+            else:
+                sys.modules["crawl4ai"] = prev_c4a
+
+        # 4. Zendriver: (a) page.get timeout with tab still at about:blank rejects provisional response;
+        # (b) page.get timeout AFTER LoadEventFired returns load_capped=False.
+        zd_case = {"mode": "about_blank_provisional"}
+        _FakeRespEv = type("ResponseReceived", (), {})
+        _FakeLoadEv = type("LoadEventFired", (), {})
+        _FakeFrameNavEv = type("FrameNavigated", (), {})
+        _FakeSameDocEv = type("NavigatedWithinDocument", (), {})
+
+        class _FakeZDBrowser:
+            def __init__(self, page: object) -> None:
+                self._page = page
+
+            async def get(self, _url: str) -> object:
+                return self._page
+
+            async def stop(self) -> None:
+                return None
+
+        class _FakeZDTimerPage:
+            def __init__(self) -> None:
+                self.url = "about:blank"
+                self.target = types.SimpleNamespace(url="about:blank")
+                self._handlers: dict[object, object] = {}
+
+            def add_handler(self, ev: object, fn: object) -> None:
+                self._handlers[ev] = fn
+
+            async def send(self, _cmd: object) -> object:
+                return types.SimpleNamespace(frame=types.SimpleNamespace(id_="F1"))
+
+            async def get(self, url: str) -> None:
+                if _FakeRespEv in self._handlers:
+                    await self._handlers[_FakeRespEv](  # type: ignore[operator]
+                        types.SimpleNamespace(
+                            type_="Document",
+                            frame_id="F1",
+                            loader_id="L1",
+                            response=types.SimpleNamespace(status=200, url=url, headers={"content-type": "text/html"}),
+                        )
+                    )
+                if zd_case["mode"] == "load_fired_before_timeout":
+                    self.url = url
+                    self.target.url = url
+                    if _FakeLoadEv in self._handlers:
+                        await self._handlers[_FakeLoadEv](types.SimpleNamespace())  # type: ignore[operator]
+                raise asyncio.TimeoutError("page.get idle wait timed out")
+
+            async def evaluate(self, expr: str) -> object:
+                if expr == "document.readyState":
+                    return "complete"
+                body = "Zendriver rendered article text with plenty of words so challenge settle does not trigger."
+                return json.dumps({
+                    "html": f"<html><head><title>ZD</title></head><body><main>{body}</main></body></html>",
+                    "innerText": body,
+                    "title": "ZD",
+                    "url": self.url,
+                })
+
+        zd_stub = types.ModuleType("zendriver")
+        zd_stub.cdp = types.SimpleNamespace(  # type: ignore[attr-defined]
+            network=types.SimpleNamespace(
+                enable=lambda: "net.enable",
+                ResponseReceived=_FakeRespEv,
+            ),
+            page=types.SimpleNamespace(
+                enable=lambda: "page.enable",
+                get_frame_tree=lambda: "page.tree",
+                FrameNavigated=_FakeFrameNavEv,
+                NavigatedWithinDocument=_FakeSameDocEv,
+                LoadEventFired=_FakeLoadEv,
+            ),
+        )
+
+        async def _zd_start(**_kw: object) -> object:
+            return _FakeZDBrowser(_FakeZDTimerPage())
+
+        zd_stub.start = _zd_start  # type: ignore[attr-defined]
+        prev_zd = sys.modules.get("zendriver")
+        sys.modules["zendriver"] = zd_stub
+        try:
+            zd_path = Path(ADAPTERS_DIR) / "zendriver" / "app.py"
+            zd_spec = importlib.util.spec_from_file_location("_test_zendriver_r1", zd_path)
+            assert zd_spec is not None and zd_spec.loader is not None
+            zd_mod = importlib.util.module_from_spec(zd_spec)
+            zd_spec.loader.exec_module(zd_mod)
+
+            with self.assertRaises(asyncio.TimeoutError):
+                asyncio.run(zd_mod._scrape_async(ScrapeRequest(url="https://example.com/stall", timeout_ms=5000)))
+
+            zd_case["mode"] = "load_fired_before_timeout"
+            zd_ok = asyncio.run(
+                zd_mod._scrape_async(ScrapeRequest(url="https://example.com/loaded", timeout_ms=5000))
+            )
+            self.assertEqual(zd_ok.http_status, 200)
+            self.assertFalse(zd_ok.load_capped)
+        finally:
+            if prev_zd is None:
+                sys.modules.pop("zendriver", None)
+            else:
+                sys.modules["zendriver"] = prev_zd
+
+        # 5. Botasaurus: tab.send(Page.navigate) receives bounded timeout <= LOAD_CAP_MS and is restored.
+        seen_bota_send_timeouts: list[float] = []
+
+        class _FakeBotaTab:
+            def __init__(self) -> None:
+                self.target = types.SimpleNamespace(url="https://example.com/bota")
+                self._handlers: dict[object, object] = {}
+
+            def add_handler(self, ev: object, fn: object) -> None:
+                self._handlers[ev] = fn
+
+            def send(self, _cmd: object, _is_update: bool = False, wait_for_response: bool = True, timeout: object = None) -> object:
+                seen_bota_send_timeouts.append(-1.0 if timeout is None else float(timeout))
+                return None
+
+        class _FakeBotaDriver:
+            def __init__(self, **_kw: object) -> None:
+                self._tab = _FakeBotaTab()
+                self.current_url = "https://example.com/bota"
+                self.page_html = "<html><head><title>Bota</title></head><body><main>Rendered botasaurus article content with enough text.</main></body></html>"
+
+            def google_get(self, url: str, bypass_cloudflare: bool = False, timeout: float = 60.0) -> None:
+                # Simulate Browser.get calling tab.send(cdp.page.navigate(...)) with default timeout=None.
+                self._tab.send("Page.navigate")
+                self.current_url = url
+
+            def run_js(self, script: str, timeout: float = 5.0) -> object:
+                if "document.readyState" in script:
+                    return "complete"
+                body = "Rendered botasaurus article content with enough text so challenge settle does not trigger."
+                return json.dumps({
+                    "html": f"<html><head><title>Bota</title></head><body><main>{body}</main></body></html>",
+                    "innerText": body,
+                    "title": "Bota",
+                    "url": self.current_url,
+                })
+
+            def close(self) -> None:
+                return None
+
+        bota_stub = types.ModuleType("botasaurus_driver")
+        bota_stub.Driver = _FakeBotaDriver  # type: ignore[attr-defined]
+        prev_bota = sys.modules.get("botasaurus_driver")
+        sys.modules["botasaurus_driver"] = bota_stub
+        try:
+            bota_path = Path(ADAPTERS_DIR) / "botasaurus" / "app.py"
+            bota_spec = importlib.util.spec_from_file_location("_test_bota_r1", bota_path)
+            assert bota_spec is not None and bota_spec.loader is not None
+            bota_mod = importlib.util.module_from_spec(bota_spec)
+            bota_spec.loader.exec_module(bota_mod)
+
+            b_res = bota_mod._scrape_in_worker(ScrapeRequest(url="https://example.com/bota", timeout_ms=60000))
+            self.assertEqual(b_res.http_status, 0)
+            self.assertFalse(b_res.load_capped)
+            self.assertEqual(len(seen_bota_send_timeouts), 1)
+            self.assertGreater(seen_bota_send_timeouts[0], 0.0)
+            self.assertLessEqual(seen_bota_send_timeouts[0], LOAD_CAP_MS / 1000.0 + 0.1)
+        finally:
+            if prev_bota is None:
+                sys.modules.pop("botasaurus_driver", None)
+            else:
+                sys.modules["botasaurus_driver"] = prev_bota
+
+        # 6. SeleniumBase: _drain_sb_cdp pumps sb.cdp.loop during settle, and LoadEventFired before
+        # page.get TimeoutError reports load_capped=False.
+        sb_loop_pumped = {"count": 0}
+        _SBLoadEv = type("LoadEventFired", (), {})
+        _SBReqStart = type("RequestWillBeSent", (), {})
+        _SBReqEnd = type("LoadingFinished", (), {})
+        _SBRespEv = type("ResponseReceived", (), {})
+
+        class _FakeSBContext:
+            def __init__(self, **_kw: object) -> None:
+                self._loop = asyncio.new_event_loop()
+                self._handlers: dict[object, object] = {}
+                self.cdp = self
+                self.loop = self._loop
+                self.page = self
+                self.target = types.SimpleNamespace(url="https://example.com/sb")
+                self.url = "https://example.com/sb"
+
+            def __enter__(self) -> "_FakeSBContext":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self._loop.close()
+
+            def activate_cdp_mode(self, _url: str) -> None:
+                return None
+
+            def add_handler(self, ev: object, fn: object) -> None:
+                self._handlers[ev] = fn
+
+            def sleep(self, _sec: float) -> None:
+                raise AssertionError("blocking sb.cdp.sleep must not be used when sb.cdp.loop is available")
+
+            async def get(self, url: str) -> None:
+                # Fire document response + LoadEventFired, schedule an inflight request that finishes
+                # on the event loop 50ms later, then raise TimeoutError from page.get's own idle wait.
+                self._handlers[_SBRespEv](  # type: ignore[operator]
+                    types.SimpleNamespace(
+                        type_="Document",
+                        frame_id="F1",
+                        loader_id="L1",
+                        response=types.SimpleNamespace(status=200, url=url, headers={"content-type": "text/html"}),
+                    )
+                )
+                self._handlers[_SBLoadEv](types.SimpleNamespace())  # type: ignore[operator]
+                self._handlers[_SBReqStart](types.SimpleNamespace(request_id="req-async"))  # type: ignore[operator]
+
+                def _complete_req() -> None:
+                    sb_loop_pumped["count"] += 1
+                    self._handlers[_SBReqEnd](types.SimpleNamespace(request_id="req-async"))  # type: ignore[operator]
+
+                self._loop.call_later(0.05, _complete_req)
+                raise asyncio.TimeoutError("page.get idle timed out")
+
+            async def evaluate(self, expr: str) -> object:
+                if expr == "document.readyState":
+                    return "complete"
+                body = "SeleniumBase rendered article text with plenty of words so challenge settle does not trigger."
+                return json.dumps({
+                    "html": f"<html><head><title>SB</title></head><body><main>{body}</main></body></html>",
+                    "innerText": body,
+                    "title": "SB",
+                    "url": self.url,
+                })
+
+            async def send(self, _cmd: object) -> object:
+                return types.SimpleNamespace(frame=types.SimpleNamespace(id_="F1"))
+
+        sb_stub = types.ModuleType("seleniumbase")
+        sb_stub.SB = _FakeSBContext  # type: ignore[attr-defined]
+        mycdp_stub = types.ModuleType("mycdp")
+        mycdp_stub.network = types.SimpleNamespace(  # type: ignore[attr-defined]
+            enable=lambda: "net.enable",
+            ResponseReceived=_SBRespEv,
+            RequestWillBeSent=_SBReqStart,
+            LoadingFinished=_SBReqEnd,
+        )
+        mycdp_stub.page = types.SimpleNamespace(  # type: ignore[attr-defined]
+            enable=lambda: "page.enable",
+            get_frame_tree=lambda: "page.tree",
+            LoadEventFired=_SBLoadEv,
+        )
+        prev_sb = sys.modules.get("seleniumbase")
+        prev_mycdp = sys.modules.get("mycdp")
+        sys.modules["seleniumbase"] = sb_stub
+        sys.modules["mycdp"] = mycdp_stub
+        try:
+            sb_path = Path(ADAPTERS_DIR) / "seleniumbase" / "app.py"
+            sb_spec = importlib.util.spec_from_file_location("_test_sb_r1", sb_path)
+            assert sb_spec is not None and sb_spec.loader is not None
+            sb_mod = importlib.util.module_from_spec(sb_spec)
+            sb_spec.loader.exec_module(sb_mod)
+
+            sb_res = sb_mod._scrape_in_worker(ScrapeRequest(url="https://example.com/sb", timeout_ms=5000))
+            self.assertEqual(sb_res.http_status, 200)
+            self.assertFalse(sb_res.load_capped)
+            self.assertEqual(sb_loop_pumped["count"], 1)
+        finally:
+            if prev_sb is None:
+                sys.modules.pop("seleniumbase", None)
+            else:
+                sys.modules["seleniumbase"] = prev_sb
+            if prev_mycdp is None:
+                sys.modules.pop("mycdp", None)
+            else:
+                sys.modules["mycdp"] = prev_mycdp
+
+    def test_pr46_round2_readiness_regressions(self) -> None:
+        import asyncio
+        import importlib.util
+        import json
+        import sys
+        import types
+        from pathlib import Path
+
+        # 1. Botasaurus: google_get receives timeout=0.0 when tab.send is wrapped (preventing a
+        # fresh readyState timer after Page.navigate), and tab.send is restored BEFORE timeout
+        # rescue reads driver.current_url / driver.page_html.
+        seen_call_timeouts: list[float] = []
+        send_was_restored = {"ok": False}
+
+        class _BotaTabR2:
+            def __init__(self) -> None:
+                self.target = types.SimpleNamespace(url="https://example.com/r2")
+                self._handlers: dict[object, object] = {}
+
+            def add_handler(self, ev: object, fn: object) -> None:
+                self._handlers[ev] = fn
+
+            def send(self, _cmd: object, _is_update: bool = False, wait_for_response: bool = True, timeout: object = None) -> object:
+                if _cmd == "Page.navigate":
+                    raise TimeoutError("Page.navigate timed out at load_cap")
+                return "ok"
+
+        class _BotaDriverR2:
+            def __init__(self, **_kw: object) -> None:
+                self._tab = _BotaTabR2()
+                self._orig_send = self._tab.send
+                self.page_html = "<html><head><title>Rescued</title></head><body><main>" + ("x" * 250) + "</main></body></html>"
+
+            @property
+            def current_url(self) -> str:
+                # Verify tab.send is restored before timeout rescue inspects current_url.
+                send_was_restored["ok"] = self._tab.send == self._orig_send
+                self._tab.send("Target.getInfo")
+                return "https://example.com/r2"
+
+            def google_get(self, url: str, bypass_cloudflare: bool = False, timeout: float = 60.0) -> None:
+                seen_call_timeouts.append(float(timeout))
+                self._tab.send("Page.navigate")
+
+            def run_js(self, script: str, timeout: float = 5.0) -> object:
+                body = "Rescued botasaurus article content with enough text so challenge settle does not trigger."
+                return json.dumps({
+                    "html": f"<html><head><title>Rescued</title></head><body><main>{body}</main></body></html>",
+                    "innerText": body,
+                    "title": "Rescued",
+                    "url": "https://example.com/r2",
+                })
+
+            def close(self) -> None:
+                return None
+
+        bota_stub = types.ModuleType("botasaurus_driver")
+        bota_stub.Driver = _BotaDriverR2  # type: ignore[attr-defined]
+        prev_bota = sys.modules.get("botasaurus_driver")
+        sys.modules["botasaurus_driver"] = bota_stub
+        try:
+            bota_path = Path(ADAPTERS_DIR) / "botasaurus" / "app.py"
+            bota_spec = importlib.util.spec_from_file_location("_test_bota_r2", bota_path)
+            assert bota_spec is not None and bota_spec.loader is not None
+            bota_mod = importlib.util.module_from_spec(bota_spec)
+            bota_spec.loader.exec_module(bota_mod)
+
+            res = bota_mod._scrape_in_worker(ScrapeRequest(url="https://example.com/r2", timeout_ms=5000))
+            self.assertEqual(seen_call_timeouts, [0.0])
+            self.assertTrue(send_was_restored["ok"])
+            self.assertTrue(res.load_capped)
+            self.assertEqual(res.final_url, "https://example.com/r2")
+        finally:
+            if prev_bota is None:
+                sys.modules.pop("botasaurus_driver", None)
+            else:
+                sys.modules["botasaurus_driver"] = prev_bota
+
+        # 2. Crawl4AI: (a) 302 with >200-char HTML is NOT rescued on arun() timeout;
+        # (b) blank return_snap is pruned so validated after_goto_snap is returned.
+        c4a_mode = {"case": "302_big_html"}
+
+        class _C4AStratR2:
+            def __init__(self) -> None:
+                self.hooks: dict[str, object] = {}
+
+            def set_hook(self, name: str, fn: object) -> None:
+                self.hooks[name] = fn
+
+        class _C4ACrawlerR2:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                self.crawler_strategy = _C4AStratR2()
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def arun(self, url: str, config: dict[str, object]) -> object:
+                main_frame = object()
+                listeners: dict[str, list[object]] = {}
+                eval_calls = {"n": 0}
+
+                class _PageR2:
+                    def __init__(self) -> None:
+                        self.main_frame = main_frame
+                        self.url = url
+
+                    def on(self, ev: str, fn: object) -> None:
+                        listeners.setdefault(ev, []).append(fn)
+
+                    async def wait_for_load_state(self, _state: str, timeout: int = 1000) -> None:
+                        return None
+
+                    async def evaluate(self, _expr: str) -> dict[str, object]:
+                        eval_calls["n"] += 1
+                        if c4a_mode["case"] == "302_big_html":
+                            return {
+                                "html": "<html><body>" + ("Redirecting... " * 30) + "</body></html>",
+                                "innerText": "Redirecting... " * 10,
+                                "title": "Moved",
+                                "url": url,
+                            }
+                        if eval_calls["n"] == 1:
+                            body = "Validated after_goto article content with enough visible text to skip challenge settle."
+                            return {
+                                "html": f"<html><head><title>Valid</title></head><body><main>{body}</main></body></html>",
+                                "innerText": body,
+                                "title": "Valid",
+                                "url": url,
+                            }
+                        # Return hook sees blank about:blank snapshot.
+                        return {"html": "", "innerText": "", "title": "", "url": "about:blank"}
+
+                page = _PageR2()
+                await self.crawler_strategy.hooks["before_goto"](page, None, url)  # type: ignore[operator]
+                status = 302 if c4a_mode["case"] == "302_big_html" else 200
+                resp = types.SimpleNamespace(
+                    status=status,
+                    headers={"content-type": "text/html"},
+                    url=url,
+                    frame=main_frame,
+                    request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                )
+                for fn in listeners.get("response", []):
+                    fn(resp)  # type: ignore[operator]
+                await self.crawler_strategy.hooks["after_goto"](page, None, url, resp)  # type: ignore[operator]
+                if c4a_mode["case"] == "blank_return_snap":
+                    page.url = "about:blank"
+                    await self.crawler_strategy.hooks["before_return_html"](page, None)  # type: ignore[operator]
+                raise asyncio.TimeoutError("arun timed out")
+
+        c4a_stub = types.ModuleType("crawl4ai")
+        c4a_stub.AsyncWebCrawler = _C4ACrawlerR2  # type: ignore[attr-defined]
+        c4a_stub.BrowserConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        c4a_stub.CacheMode = types.SimpleNamespace(BYPASS="bypass")  # type: ignore[attr-defined]
+        c4a_stub.CrawlerRunConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        prev_c4a = sys.modules.get("crawl4ai")
+        sys.modules["crawl4ai"] = c4a_stub
+        try:
+            c4a_path = Path(ADAPTERS_DIR) / "crawl4ai" / "app.py"
+            c4a_spec = importlib.util.spec_from_file_location("_test_crawl4ai_r2", c4a_path)
+            assert c4a_spec is not None and c4a_spec.loader is not None
+            c4a_mod = importlib.util.module_from_spec(c4a_spec)
+            c4a_spec.loader.exec_module(c4a_mod)
+
+            with self.assertRaises(asyncio.TimeoutError):
+                asyncio.run(c4a_mod._scrape_async(ScrapeRequest(url="https://example.com/302", timeout_ms=5000)))
+
+            c4a_mode["case"] = "blank_return_snap"
+            rescued = asyncio.run(c4a_mod._scrape_async(ScrapeRequest(url="https://example.com/valid", timeout_ms=5000)))
+            self.assertEqual(rescued.http_status, 200)
+            self.assertEqual(rescued.title, "Valid")
+            self.assertEqual(rescued.final_url, "https://example.com/valid")
+            self.assertFalse(rescued.load_capped)
+        finally:
+            if prev_c4a is None:
+                sys.modules.pop("crawl4ai", None)
+            else:
+                sys.modules["crawl4ai"] = prev_c4a
+
+        # 3. Zendriver & SeleniumBase: LoadEventFired arriving 15ms into a 50ms final poll wakes
+        # immediately and records load_capped=False.
+        _ZDLoadEv = type("LoadEventFired", (), {})
+        _ZDRespEv = type("ResponseReceived", (), {})
+
+        class _ZDFinalPollPage:
+            def __init__(self) -> None:
+                self.url = "https://example.com/zd-final"
+                self.target = types.SimpleNamespace(url="https://example.com/zd-final")
+                self._handlers: dict[object, object] = {}
+
+            def add_handler(self, ev: object, fn: object) -> None:
+                self._handlers[ev] = fn
+
+            async def send(self, _cmd: object) -> object:
+                return types.SimpleNamespace(frame=types.SimpleNamespace(id_="F1"))
+
+            async def get(self, url: str) -> None:
+                await self._handlers[_ZDRespEv](  # type: ignore[operator]
+                    types.SimpleNamespace(
+                        type_="Document",
+                        frame_id="F1",
+                        loader_id="L1",
+                        response=types.SimpleNamespace(status=200, url=url, headers={"content-type": "text/html"}),
+                    )
+                )
+                # Fire LoadEventFired 15ms later (inside a 45ms load cap).
+                async def _fire_soon() -> None:
+                    await asyncio.sleep(0.015)
+                    await self._handlers[_ZDLoadEv](types.SimpleNamespace())  # type: ignore[operator]
+
+                asyncio.create_task(_fire_soon())
+
+            async def evaluate(self, expr: str) -> object:
+                if expr == "document.readyState":
+                    return "loading"
+                body = "Zendriver final-poll rendered article body with enough visible text to skip challenge settle."
+                return json.dumps({
+                    "html": f"<html><head><title>ZDF</title></head><body><main>{body}</main></body></html>",
+                    "innerText": body,
+                    "title": "ZDF",
+                    "url": self.url,
+                })
+
+        class _ZDFinalBrowser:
+            def __init__(self, p: object) -> None:
+                self._p = p
+
+            async def get(self, _u: str) -> object:
+                return self._p
+
+            async def stop(self) -> None:
+                return None
+
+        zd_stub = types.ModuleType("zendriver")
+        zd_stub.cdp = types.SimpleNamespace(  # type: ignore[attr-defined]
+            network=types.SimpleNamespace(enable=lambda: "n", ResponseReceived=_ZDRespEv),
+            page=types.SimpleNamespace(enable=lambda: "p", get_frame_tree=lambda: "t", LoadEventFired=_ZDLoadEv),
+        )
+
+        async def _zd_start_r2(**_kw: object) -> object:
+            return _ZDFinalBrowser(_ZDFinalPollPage())
+
+        zd_stub.start = _zd_start_r2  # type: ignore[attr-defined]
+        prev_zd = sys.modules.get("zendriver")
+        sys.modules["zendriver"] = zd_stub
+        try:
+            zd_path = Path(ADAPTERS_DIR) / "zendriver" / "app.py"
+            zd_spec = importlib.util.spec_from_file_location("_test_zd_r2", zd_path)
+            assert zd_spec is not None and zd_spec.loader is not None
+            zd_mod = importlib.util.module_from_spec(zd_spec)
+            zd_spec.loader.exec_module(zd_mod)
+
+            orig_compute = zd_mod.compute_load_timeout_ms
+            zd_mod.compute_load_timeout_ms = lambda *_a, **_kw: 45  # type: ignore[assignment]
+            try:
+                zd_res = asyncio.run(zd_mod._scrape_async(ScrapeRequest(url="https://example.com/zd-final", timeout_ms=5000)))
+            finally:
+                zd_mod.compute_load_timeout_ms = orig_compute
+            self.assertEqual(zd_res.http_status, 200)
+            self.assertFalse(zd_res.load_capped)
+        finally:
+            if prev_zd is None:
+                sys.modules.pop("zendriver", None)
+            else:
+                sys.modules["zendriver"] = prev_zd
+
+        _SBLoadEvR2 = type("LoadEventFired", (), {})
+        _SBRespEvR2 = type("ResponseReceived", (), {})
+
+        class _FakeSBR2:
+            def __init__(self, **_kw: object) -> None:
+                self._loop = asyncio.new_event_loop()
+                self._handlers: dict[object, object] = {}
+                self.cdp = self
+                self.loop = self._loop
+                self.page = self
+                self.target = types.SimpleNamespace(url="https://example.com/sb-final")
+                self.url = "https://example.com/sb-final"
+
+            def __enter__(self) -> "_FakeSBR2":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self._loop.close()
+
+            def activate_cdp_mode(self, _u: str) -> None:
+                return None
+
+            def add_handler(self, ev: object, fn: object) -> None:
+                self._handlers[ev] = fn
+
+            def sleep(self, _s: float) -> None:
+                return None
+
+            async def get(self, url: str) -> None:
+                self._handlers[_SBRespEvR2](  # type: ignore[operator]
+                    types.SimpleNamespace(
+                        type_="Document",
+                        frame_id="F1",
+                        loader_id="L1",
+                        response=types.SimpleNamespace(status=200, url=url, headers={"content-type": "text/html"}),
+                    )
+                )
+                self._loop.call_later(0.065, lambda: self._handlers[_SBLoadEvR2](types.SimpleNamespace()))  # type: ignore[operator]
+
+            async def evaluate(self, expr: str) -> object:
+                if expr == "document.readyState":
+                    return "loading"
+                body = "SeleniumBase final-poll rendered article body with enough visible text to skip challenge settle."
+                return json.dumps({
+                    "html": f"<html><head><title>SBF</title></head><body><main>{body}</main></body></html>",
+                    "innerText": body,
+                    "title": "SBF",
+                    "url": self.url,
+                })
+
+            async def send(self, _cmd: object) -> object:
+                return types.SimpleNamespace(frame=types.SimpleNamespace(id_="F1"))
+
+        sb_stub = types.ModuleType("seleniumbase")
+        sb_stub.SB = _FakeSBR2  # type: ignore[attr-defined]
+        mycdp_stub = types.ModuleType("mycdp")
+        mycdp_stub.network = types.SimpleNamespace(enable=lambda: "n", ResponseReceived=_SBRespEvR2)  # type: ignore[attr-defined]
+        mycdp_stub.page = types.SimpleNamespace(enable=lambda: "p", get_frame_tree=lambda: "t", LoadEventFired=_SBLoadEvR2)  # type: ignore[attr-defined]
+        prev_sb = sys.modules.get("seleniumbase")
+        prev_mycdp = sys.modules.get("mycdp")
+        sys.modules["seleniumbase"] = sb_stub
+        sys.modules["mycdp"] = mycdp_stub
+        try:
+            sb_path = Path(ADAPTERS_DIR) / "seleniumbase" / "app.py"
+            sb_spec = importlib.util.spec_from_file_location("_test_sb_r2", sb_path)
+            assert sb_spec is not None and sb_spec.loader is not None
+            sb_mod = importlib.util.module_from_spec(sb_spec)
+            sb_spec.loader.exec_module(sb_mod)
+
+            orig_sb_compute = sb_mod.compute_load_timeout_ms
+            sb_mod.compute_load_timeout_ms = lambda *_a, **_kw: 90  # type: ignore[assignment]
+            try:
+                sb_res = sb_mod._scrape_in_worker(ScrapeRequest(url="https://example.com/sb-final", timeout_ms=5000))
+            finally:
+                sb_mod.compute_load_timeout_ms = orig_sb_compute
+            self.assertEqual(sb_res.http_status, 200)
+            self.assertFalse(sb_res.load_capped)
+        finally:
+            if prev_sb is None:
+                sys.modules.pop("seleniumbase", None)
+            else:
+                sys.modules["seleniumbase"] = prev_sb
+            if prev_mycdp is None:
+                sys.modules.pop("mycdp", None)
+            else:
+                sys.modules["mycdp"] = prev_mycdp
 
 
 if __name__ == "__main__":

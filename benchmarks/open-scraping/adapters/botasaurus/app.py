@@ -13,10 +13,12 @@ from typing import Any
 from botasaurus_driver import Driver
 
 from _shared.py_runtime import (
+    CDPNetworkIdleTracker,
     CHALLENGE_SETTLE_MAX_SEC,
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
+    compute_load_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
     init_cdp_nav_state,
@@ -32,6 +34,7 @@ from _shared.py_runtime import (
     run_worker_cli,
     select_cdp_final_url,
     serve_adapter,
+    wait_for_cdp_readiness_sync,
 )
 
 
@@ -461,6 +464,8 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             except Exception:
                 pass
 
+        net_tracker = CDPNetworkIdleTracker()
+        load_state = {"fired": False}
         tab = getattr(driver, "_tab", None)
         if tab is not None and hasattr(tab, "add_handler"):
             try:
@@ -494,32 +499,141 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                     except Exception:
                         pass
 
+                def _on_load_event(_event: Any) -> None:
+                    load_state["fired"] = True
+
+                def _on_req_started(event: Any) -> None:
+                    try:
+                        net_tracker.on_request_started(str(getattr(event, "request_id", "") or ""))
+                    except Exception:
+                        pass
+
+                def _on_req_finished(event: Any) -> None:
+                    try:
+                        net_tracker.on_request_finished(str(getattr(event, "request_id", "") or ""))
+                    except Exception:
+                        pass
+
                 if hasattr(b_cdp, "page") and hasattr(b_cdp.page, "FrameNavigated"):
                     tab.add_handler(b_cdp.page.FrameNavigated, _on_frame_navigated)
                 if hasattr(b_cdp, "page") and hasattr(b_cdp.page, "NavigatedWithinDocument"):
                     tab.add_handler(b_cdp.page.NavigatedWithinDocument, _on_same_doc_nav)
+                if hasattr(b_cdp, "page") and hasattr(b_cdp.page, "LoadEventFired"):
+                    tab.add_handler(b_cdp.page.LoadEventFired, _on_load_event)
+                if hasattr(b_cdp, "network") and hasattr(b_cdp.network, "RequestWillBeSent"):
+                    tab.add_handler(b_cdp.network.RequestWillBeSent, _on_req_started)
+                if hasattr(b_cdp, "network") and hasattr(b_cdp.network, "LoadingFinished"):
+                    tab.add_handler(b_cdp.network.LoadingFinished, _on_req_finished)
+                if hasattr(b_cdp, "network") and hasattr(b_cdp.network, "LoadingFailed"):
+                    tab.add_handler(b_cdp.network.LoadingFailed, _on_req_finished)
             except Exception:
                 pass
 
-        nav_timeout = deadline - time.monotonic()
-        if nav_timeout <= 0:
+        load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
+        if load_budget_ms <= 0:
             raise TimeoutError("botasaurus scrape exceeded timeout_ms before navigation")
+        nav_timeout = load_budget_ms / 1000.0
+        nav_deadline = min(deadline, time.monotonic() + nav_timeout)
+        nav_timed_out = False
+        nav_send_timed_out = {"flag": False}
         nav_fn = getattr(driver, "google_get", None)
+
+        # In botasaurus-driver 4.0.101, google_get(timeout=...) starts a fresh readyState
+        # polling timer AFTER Page.navigate (which defaults to a 200s wait) and swallows
+        # exceptions from tab.send inside that loop. Wrap tab.send so Page.navigate obeys
+        # nav_deadline, and pass timeout=0.0 when tab.send is wrapped so Botasaurus's inner
+        # readyState loop exits immediately and hands remaining load waiting to our single
+        # shared wait_for_cdp_readiness_sync(load_cap_ms=rem_load_ms).
+        orig_tab_send = getattr(tab, "send", None) if tab is not None else None
+        wrapped_tab_send = tab is not None and callable(orig_tab_send)
+        if wrapped_tab_send:
+            def _bounded_tab_send(*args: Any, **kwargs: Any) -> Any:
+                rem_send = nav_deadline - time.monotonic()
+                if rem_send <= 0.05:
+                    nav_send_timed_out["flag"] = True
+                    raise TimeoutError("botasaurus navigation exceeded load_cap_ms")
+                try:
+                    if len(args) >= 4:
+                        args_list = list(args)
+                        req_t = args_list[3]
+                        if req_t is None or float(req_t) > rem_send:
+                            args_list[3] = rem_send
+                        return orig_tab_send(*args_list, **kwargs)
+                    req_t = kwargs.get("timeout")
+                    if req_t is None or float(req_t) > rem_send:
+                        kwargs["timeout"] = rem_send
+                    return orig_tab_send(*args, **kwargs)
+                except Exception as send_exc:
+                    if is_timeout_error(send_exc):
+                        nav_send_timed_out["flag"] = True
+                    raise
+
+            tab.send = _bounded_tab_send
+
+        # Restore tab.send BEFORE any timeout rescue reads driver.page_html/current_url.
+        nav_exc: Exception | None = None
         try:
+            call_timeout = 0.0 if wrapped_tab_send else nav_timeout
             if callable(nav_fn):
-                nav_fn(req.url, bypass_cloudflare=False, timeout=nav_timeout)
+                nav_fn(req.url, bypass_cloudflare=False, timeout=call_timeout)
             else:
-                driver.get(req.url, timeout=nav_timeout)
+                driver.get(req.url, timeout=call_timeout)
         except Exception as exc:
-            if not is_timeout_error(exc):
-                raise
-            partial_html = ""
-            try:
-                partial_html = str(driver.page_html or "")
-            except Exception:
+            nav_exc = exc
+        finally:
+            if wrapped_tab_send:
+                tab.send = orig_tab_send
+
+        if nav_exc is not None:
+            if not is_timeout_error(nav_exc):
+                raise nav_exc
+            # When call_timeout=0.0 exits Botasaurus's inner readyState loop early while
+            # nav_deadline still has budget remaining, hand off to wait_for_cdp_readiness_sync.
+            if nav_send_timed_out["flag"] or time.monotonic() >= nav_deadline or not wrapped_tab_send:
+                nav_timed_out = True
                 partial_html = ""
-            if int(captured["status"]) <= 0 and len(partial_html) < 200:
-                raise
+                try:
+                    partial_html = str(driver.page_html or "")
+                except Exception:
+                    partial_html = ""
+                cur_status = int(captured["status"] or 0)
+                cur_url = str(getattr(driver, "current_url", "") or captured.get("url") or "").strip().lower()
+                is_committed = (
+                    bool(cur_url)
+                    and cur_url != "about:blank"
+                    and (
+                        (cur_status > 0 and not (300 <= cur_status < 400))
+                        or (not (300 <= cur_status < 400) and len(partial_html) >= 200)
+                    )
+                )
+                if not is_committed:
+                    raise nav_exc
+
+        def _eval_bota_ready_state(rem_sec: float) -> str | None:
+            try:
+                res = driver.run_js("return document.readyState;", timeout=min(1.0, rem_sec))
+                return str(res) if isinstance(res, str) else None
+            except TypeError:
+                res = driver.run_js("return document.readyState;")
+                return str(res) if isinstance(res, str) else None
+
+        # Shared readiness policy: capped load/readyState wait (LOAD_CAP_MS) + network-quiet settle.
+        if nav_timed_out and not load_state["fired"]:
+            load_capped = True
+        else:
+            rem_load_ms = int((nav_deadline - time.monotonic()) * 1000)
+            if not load_state["fired"] and rem_load_ms <= 0:
+                load_capped = True
+            else:
+                load_capped = wait_for_cdp_readiness_sync(
+                    hard_deadline=deadline,
+                    timeout_sec=timeout_sec,
+                    is_loaded=lambda: load_state["fired"],
+                    drain_step=lambda step: time.sleep(step),
+                    network_tracker=net_tracker,
+                    eval_ready_state=_eval_bota_ready_state,
+                    load_cap_ms=max(1, rem_load_ms),
+                )
 
         snap = _read_botasaurus_snapshot(driver, captured, deadline)
 
@@ -537,7 +651,6 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 snap["inner_text"] if snap["has_inner_text"] else None,
             )
             or int(snap["status"]) in (403, 429, 503)
-            or (snap["has_inner_text"] and len(str(snap["inner_text"] or "")) < 500)
         )
         if needs_bypass and time.monotonic() < settle_deadline:
             if not _run_bounded_cloudflare_bypass(driver, settle_deadline):
@@ -620,6 +733,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             headers_subset=headers_subset,
             html=html_text,
             screenshot_bytes=screenshot_bytes,
+            load_capped=load_capped,
         )
     finally:
         if driver_busy:

@@ -20,11 +20,13 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import urlopen
 
 from _shared.py_runtime import (
+    CDPNetworkIdleTracker,
     CHALLENGE_SETTLE_MAX_SEC,
     RENDERED_SNAPSHOT_CDP_JS,
     ScrapeRequest,
     ScrapeResult,
     classify_error_kind,
+    compute_load_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
     looks_like_challenge,
@@ -32,6 +34,7 @@ from _shared.py_runtime import (
     resolve_command_version,
     scrub_proxy_credentials,
     serve_adapter,
+    wait_for_cdp_readiness_sync,
 )
 
 OBSCURA_BIN = os.environ.get("OBSCURA_BIN", "/usr/local/bin/obscura")
@@ -473,6 +476,7 @@ class _ObscuraCDPSession:
         self.load_fired: bool = False
         self.network_idle_fired: bool = False
         self.loading_failed_error: str = ""
+        self.network_tracker = CDPNetworkIdleTracker()
 
     def _handle_event(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
@@ -522,7 +526,12 @@ class _ObscuraCDPSession:
                     if resp_loader_id:
                         self._doc_responses_by_loader[resp_loader_id] = (status, dict(self.main_headers))
                     self.nav_seq += 1
+        elif method == "Network.requestWillBeSent":
+            self.network_tracker.on_request_started(str(params.get("requestId") or ""))
+        elif method == "Network.loadingFinished":
+            self.network_tracker.on_request_finished(str(params.get("requestId") or ""))
         elif method == "Network.loadingFailed":
+            self.network_tracker.on_request_finished(str(params.get("requestId") or ""))
             res_type = str(params.get("type") or "").lower()
             loader_id = str(params.get("loaderId") or "")
             if res_type == "document" and self.main_status <= 0:
@@ -689,7 +698,12 @@ def _read_obscura_snapshot(cdp: Any, deadline: float) -> dict[str, Any]:
     raise TimeoutError("obscura snapshot exceeded scrape deadline")
 
 
-def _build_obscura_scrape_result(snap: dict[str, Any], req: ScrapeRequest) -> ScrapeResult:
+def _build_obscura_scrape_result(
+    snap: dict[str, Any],
+    req: ScrapeRequest,
+    *,
+    load_capped: bool = False,
+) -> ScrapeResult:
     """Build ScrapeResult from an Obscura snapshot while preserving authoritative
     empty rendered innerText whenever JS evaluation succeeded."""
     html_text = str(snap.get("html") or "")
@@ -727,6 +741,7 @@ def _build_obscura_scrape_result(snap: dict[str, Any], req: ScrapeRequest) -> Sc
         visible_text_is_rendered=visible_text_is_rendered,
         headers_subset=headers_subset,
         html=html_text,
+        load_capped=load_capped,
     )
 
 
@@ -833,11 +848,15 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
         # Reset flags after initial about:blank lifecycle events before real navigation.
         cdp.load_fired = False
         cdp.network_idle_fired = False
+        cdp.network_tracker = CDPNetworkIdleTracker()
         cdp.main_status = 0
         cdp.main_headers = {}
         cdp.nav_seq = 0
 
-        nav_deadline = max(time.monotonic() + 2.0, deadline - min(2.0, timeout_sec * 0.15))
+        load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
+        if load_budget_ms <= 0:
+            raise TimeoutError(f"obscura exceeded timeout_ms={req.timeout_ms}")
+        nav_deadline = min(deadline, time.monotonic() + load_budget_ms / 1000.0)
         nav_res = cdp.call("Page.navigate", {"url": req.url}, deadline=nav_deadline)
         if nav_res.get("frameId"):
             cdp.main_frame_id = str(nav_res["frameId"])
@@ -855,8 +874,38 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 error_message=scrub_proxy_credentials(err_txt, req.proxy_url),
             )
 
-        # Wait for loadEventFired (or networkIdle) within navigation budget.
-        cdp.drain_until(nav_deadline, stop_predicate=lambda: cdp.load_fired or bool(cdp.loading_failed_error))
+        # Shared readiness policy: capped load wait (LOAD_CAP_MS) + network-quiet settle (SETTLE_QUIET_MS / SETTLE_CAP_MS).
+        def _is_obscura_idle() -> bool:
+            return (
+                (bool(cdp.loading_failed_error) and cdp.main_status <= 0)
+                or (cdp.network_idle_fired and cdp.network_tracker.inflight_count == 0)
+            )
+
+        def _drain_obscura_cdp(step: float) -> None:
+            if not (cdp.load_fired or bool(cdp.loading_failed_error)):
+                cdp.drain_until(
+                    time.monotonic() + step,
+                    stop_predicate=lambda: cdp.load_fired or bool(cdp.loading_failed_error),
+                )
+            else:
+                cdp.drain_until(
+                    time.monotonic() + step,
+                    stop_predicate=lambda: _is_obscura_idle() or cdp.network_tracker.is_quiet(),
+                )
+
+        rem_load_ms = int((nav_deadline - time.monotonic()) * 1000)
+        if not (cdp.load_fired or bool(cdp.loading_failed_error)) and rem_load_ms <= 0:
+            load_capped = True
+        else:
+            load_capped = wait_for_cdp_readiness_sync(
+                hard_deadline=deadline,
+                timeout_sec=timeout_sec,
+                is_loaded=lambda: cdp.load_fired or bool(cdp.loading_failed_error),
+                drain_step=_drain_obscura_cdp,
+                network_tracker=cdp.network_tracker,
+                is_network_idle=_is_obscura_idle,
+                load_cap_ms=max(1, rem_load_ms),
+            )
 
         if cdp.loading_failed_error and cdp.main_status <= 0:
             err_txt = cdp.loading_failed_error
@@ -870,14 +919,9 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 error_message=scrub_proxy_credentials(err_txt, req.proxy_url),
             )
 
-        # Brief networkIdle settle.
-        idle_end = min(deadline - 1.5, time.monotonic() + 2.5)
-        if not cdp.network_idle_fired and idle_end > time.monotonic():
-            cdp.drain_until(idle_end, stop_predicate=lambda: cdp.network_idle_fired)
-
         snap = _read_obscura_snapshot(cdp, deadline)
 
-        # Bounded challenge-settle loop (up to 12s within timeout_ms).
+        # Bounded challenge-settle loop (CHALLENGE_SETTLE_MAX_SEC).
         reserve_sec = min(2.0, timeout_sec * 0.15)
         settle_deadline = min(deadline - reserve_sec, time.monotonic() + CHALLENGE_SETTLE_MAX_SEC)
         while time.monotonic() < settle_deadline and looks_like_challenge(
@@ -903,7 +947,7 @@ def scrape(req: ScrapeRequest) -> ScrapeResult:
                 error_message=f"obscura exceeded timeout_ms={req.timeout_ms}",
             )
 
-        return _build_obscura_scrape_result(snap, req)
+        return _build_obscura_scrape_result(snap, req, load_capped=load_capped)
     except TimeoutError:
         return ScrapeResult(
             http_status=0,

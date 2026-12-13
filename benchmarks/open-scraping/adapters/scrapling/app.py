@@ -13,6 +13,7 @@ from _shared.py_runtime import (
     ScrapeRequest,
     ScrapeResult,
     attach_main_frame_response_tracker,
+    compute_load_timeout_ms,
     extract_html_metadata_with_count,
     filter_headers_subset,
     is_timeout_error,
@@ -38,10 +39,23 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         "url": "",
         "status": 0,
         "headers": {},
+        "nav_seq": -1,
+        "loaded": False,
     }
+    loaded_nav_seqs: set[int] = set()
 
     def page_setup(page: Any) -> None:
         tracker_holder["tracker"] = attach_main_frame_response_tracker(page)
+
+        def _on_load(*_args: Any) -> None:
+            try:
+                tracker = tracker_holder.get("tracker") or {}
+                cur_seq = int(tracker.get("nav_seq") or 0)
+                loaded_nav_seqs.add(cur_seq)
+                if dcl_snapshot.get("nav_seq") == cur_seq:
+                    dcl_snapshot["loaded"] = True
+            except Exception:
+                pass
 
         def _on_domcontentloaded(*_args: Any) -> None:
             # Snapshot response metadata BEFORE reading DOM/title/innerText and verify
@@ -83,17 +97,21 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 dcl_snapshot["url"] = resolved_url
                 dcl_snapshot["status"] = snap_status
                 dcl_snapshot["headers"] = snap_headers
+                dcl_snapshot["nav_seq"] = nav_seq_before
+                dcl_snapshot["loaded"] = nav_seq_before in loaded_nav_seqs
             except Exception:
                 pass
 
         if hasattr(page, "on"):
             page.on("domcontentloaded", _on_domcontentloaded)
+            page.on("load", _on_load)
 
         rem_setup_ms = int((deadline - time.monotonic()) * 1000)
+        load_cap_ms = compute_load_timeout_ms(deadline, timeout_sec)
         if rem_setup_ms > 0:
-            if hasattr(page, "set_default_navigation_timeout"):
+            if hasattr(page, "set_default_navigation_timeout") and load_cap_ms > 0:
                 try:
-                    page.set_default_navigation_timeout(rem_setup_ms)
+                    page.set_default_navigation_timeout(load_cap_ms)
                 except Exception:
                     pass
             if hasattr(page, "set_default_timeout"):
@@ -138,10 +156,10 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     response = None
     try:
         with StealthySession(**session_kwargs) as session:
-            rem_ms = int((deadline - time.monotonic()) * 1000)
-            if rem_ms <= 0:
+            load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
+            if load_budget_ms <= 0:
                 raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
-            response = session.fetch(req.url, timeout=rem_ms)
+            response = session.fetch(req.url, timeout=load_budget_ms)
     except Exception as exc:
         if not is_timeout_error(exc):
             raise
@@ -171,6 +189,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 headers_subset=headers_subset,
                 html=rescued_html,
                 screenshot_bytes=None,
+                load_capped=not bool(dcl_snapshot.get("loaded", False)),
             )
         raise
 
