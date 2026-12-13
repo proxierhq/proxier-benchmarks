@@ -658,6 +658,7 @@ func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
 			TimingMS:        a.TimingMS,
 			PeakMemoryMB:    a.PeakMemoryMB,
 			MemoryScope:     a.MemoryScope,
+			LoadCapped:      a.LoadCapped,
 		})
 	}
 
@@ -933,6 +934,7 @@ func (r *Runner) executeAttempt(
 		TimingMS:            timingMS,
 		PeakMemoryMB:        resp.PeakMemoryMB,
 		MemoryScope:         memScope,
+		LoadCapped:          resp.LoadCapped,
 		ErrorKind:           nonEmptyPtr(resp.ErrorKind),
 		ErrorMessage:        nonEmptyPtr(cleanErrMsg),
 		ScreenshotID:        screenshotID,

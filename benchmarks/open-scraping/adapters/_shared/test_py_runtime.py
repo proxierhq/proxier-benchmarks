@@ -4149,6 +4149,209 @@ if __name__ == "__main__":
             self.assertGreater(peak_mb, 0.0)
             self.assertEqual(scope, "process_fallback")
 
+    def test_shared_readiness_policy_caps_load_capped_and_cdp_network_idle(self) -> None:
+        import asyncio
+        import time
+
+        from _shared.py_runtime import (
+            CDPNetworkIdleTracker,
+            LOAD_CAP_MS,
+            SETTLE_CAP_MS,
+            SETTLE_QUIET_MS,
+            ScrapeRequest,
+            _build_scrape_response,
+            compute_load_timeout_ms,
+            compute_settle_timeout_ms,
+            navigate_and_capture_playwright_async,
+            navigate_and_capture_playwright_sync,
+            wait_for_cdp_readiness_async,
+            wait_for_cdp_readiness_sync,
+        )
+
+        self.assertEqual(LOAD_CAP_MS, 25_000)
+        self.assertEqual(SETTLE_QUIET_MS, 500)
+        self.assertEqual(SETTLE_CAP_MS, 2_500)
+
+        # Load cap caps a 60s attempt at LOAD_CAP_MS while honoring tighter remaining budgets.
+        now = time.monotonic()
+        self.assertLessEqual(compute_load_timeout_ms(now + 60.0, 60.0), LOAD_CAP_MS)
+        self.assertGreaterEqual(compute_load_timeout_ms(now + 60.0, 60.0), LOAD_CAP_MS - 50)
+        self.assertLess(compute_load_timeout_ms(now + 5.0, 5.0), 4_500)
+
+        # Settle cap caps at SETTLE_CAP_MS and returns 0 when remaining budget is too tight.
+        self.assertEqual(compute_settle_timeout_ms(now + 10.0), SETTLE_CAP_MS)
+        self.assertEqual(compute_settle_timeout_ms(now + 1.0), 0)
+
+        # CDPNetworkIdleTracker enforces quiet window with zero inflight requests.
+        tracker = CDPNetworkIdleTracker(now=100.0)
+        tracker.on_request_started("r1", now=100.1)
+        self.assertFalse(tracker.is_quiet(now=101.0, quiet_sec=0.5))
+        tracker.on_request_finished("r1", now=101.0)
+        self.assertFalse(tracker.is_quiet(now=101.3, quiet_sec=0.5))
+        self.assertTrue(tracker.is_quiet(now=101.55, quiet_sec=0.5))
+
+        # Sync CDP readiness: fast load + quiet network returns load_capped=False promptly (no fixed 1.5s sleep).
+        t0 = time.monotonic()
+        sync_tracker = CDPNetworkIdleTracker()
+        sync_capped = wait_for_cdp_readiness_sync(
+            hard_deadline=t0 + 10.0,
+            timeout_sec=10.0,
+            is_loaded=lambda: True,
+            drain_step=lambda step: time.sleep(step),
+            network_tracker=sync_tracker,
+            load_cap_ms=500,
+            settle_quiet_ms=60,
+            settle_cap_ms=500,
+            poll_step_sec=0.02,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertFalse(sync_capped)
+        self.assertGreaterEqual(elapsed, 0.05)
+        self.assertLess(elapsed, 0.35)
+
+        # Sync CDP readiness: never-firing load hits load_cap_ms, does not fail, sets load_capped=True,
+        # and skips extra settle time.
+        t1 = time.monotonic()
+        busy_tracker = CDPNetworkIdleTracker()
+        busy_tracker.on_request_started("stuck-1")
+        sync_capped_hit = wait_for_cdp_readiness_sync(
+            hard_deadline=t1 + 10.0,
+            timeout_sec=10.0,
+            is_loaded=lambda: False,
+            drain_step=lambda step: time.sleep(step),
+            network_tracker=busy_tracker,
+            load_cap_ms=100,
+            settle_quiet_ms=60,
+            settle_cap_ms=500,
+            poll_step_sec=0.02,
+        )
+        elapsed_hit = time.monotonic() - t1
+        self.assertTrue(sync_capped_hit)
+        self.assertLess(elapsed_hit, 0.35)
+
+        # Sync CDP readiness: perpetual inflight request after load caps settle at settle_cap_ms.
+        t2 = time.monotonic()
+        noisy_tracker = CDPNetworkIdleTracker()
+        noisy_tracker.on_request_started("beacon-1")
+        noisy_capped = wait_for_cdp_readiness_sync(
+            hard_deadline=t2 + 10.0,
+            timeout_sec=10.0,
+            is_loaded=lambda: True,
+            drain_step=lambda step: time.sleep(step),
+            network_tracker=noisy_tracker,
+            load_cap_ms=500,
+            settle_quiet_ms=50,
+            settle_cap_ms=120,
+            poll_step_sec=0.02,
+        )
+        elapsed_noisy = time.monotonic() - t2
+        self.assertFalse(noisy_capped)
+        self.assertGreaterEqual(elapsed_noisy, 0.1)
+        self.assertLess(elapsed_noisy, 0.4)
+
+        # Async CDP readiness mirrors sync behavior.
+        async def _run_async_cdp() -> tuple[bool, bool]:
+            at0 = time.monotonic()
+            atracker = CDPNetworkIdleTracker()
+            c1 = await wait_for_cdp_readiness_async(
+                hard_deadline=at0 + 10.0,
+                timeout_sec=10.0,
+                is_loaded=lambda: False,
+                wait_step=asyncio.sleep,
+                network_tracker=atracker,
+                eval_ready_state=lambda: asyncio.sleep(0, result="complete"),
+                load_cap_ms=500,
+                settle_quiet_ms=50,
+                settle_cap_ms=400,
+                poll_step_sec=0.02,
+                ready_state_interval_sec=0.01,
+            )
+            at1 = time.monotonic()
+            c2 = await wait_for_cdp_readiness_async(
+                hard_deadline=at1 + 10.0,
+                timeout_sec=10.0,
+                is_loaded=lambda: False,
+                wait_step=asyncio.sleep,
+                network_tracker=CDPNetworkIdleTracker(),
+                load_cap_ms=80,
+                settle_quiet_ms=50,
+                settle_cap_ms=400,
+                poll_step_sec=0.02,
+            )
+            return c1, c2
+
+        c1, c2 = asyncio.run(_run_async_cdp())
+        self.assertFalse(c1)
+        self.assertTrue(c2)
+
+        # Playwright sync + async record load_capped=True on load timeout rescue and expose it in response payload.
+        class SlowLoadSyncPage:
+            url = "https://example.com/slow"
+            main_frame = object()
+
+            def __init__(self) -> None:
+                self._listeners: list[Any] = []
+                self.seen_goto_timeout = 0
+
+            def on(self, ev: str, fn: Any) -> None:
+                if ev == "response":
+                    self._listeners.append(fn)
+
+            def goto(self, _url: str, *, wait_until: str = "load", timeout: int = 0) -> None:
+                self.seen_goto_timeout = timeout
+
+                class _Req:
+                    frame = self.main_frame
+
+                class _Resp:
+                    status = 200
+                    url = "https://example.com/slow"
+                    headers = {"content-type": "text/html"}
+                    request = _Req()
+
+                for fn in self._listeners:
+                    fn(_Resp())
+                raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded ({wait_until})")
+
+            def content(self) -> str:
+                return "<html><head><title>Slow</title></head><body>" + ("content " * 40) + "</body></html>"
+
+            def evaluate(self, _js: str) -> dict[str, str]:
+                return {
+                    "html": self.content(),
+                    "innerText": "Slow page body " * 20,
+                    "title": "Slow",
+                    "url": self.url,
+                }
+
+        p_sync = SlowLoadSyncPage()
+        req = ScrapeRequest(url="https://example.com/slow", timeout_ms=60_000)
+        res_sync = navigate_and_capture_playwright_sync(p_sync, req, max_challenge_settle_sec=0.0)
+        self.assertTrue(res_sync.load_capped)
+        self.assertLessEqual(p_sync.seen_goto_timeout, LOAD_CAP_MS)
+        wire = _build_scrape_response(req, res_sync, 120, 42.0, "container_cgroup", False)
+        self.assertTrue(wire["load_capped"])
+
+        class SlowLoadAsyncPage(SlowLoadSyncPage):
+            async def goto(self, _url: str, *, wait_until: str = "load", timeout: int = 0) -> None:  # type: ignore[override]
+                super().goto(_url, wait_until=wait_until, timeout=timeout)
+
+            async def content(self) -> str:  # type: ignore[override]
+                return super().content()
+
+            async def evaluate(self, _js: str) -> dict[str, str]:  # type: ignore[override]
+                return {
+                    "html": super().content(),
+                    "innerText": "Slow page content " * 20,
+                    "title": "Slow",
+                    "url": self.url,
+                }
+
+        p_async = SlowLoadAsyncPage()
+        res_async = asyncio.run(navigate_and_capture_playwright_async(p_async, req, max_challenge_settle_sec=0.0))
+        self.assertTrue(res_async.load_capped)
+        self.assertLessEqual(p_async.seen_goto_timeout, LOAD_CAP_MS)
+
 
 if __name__ == "__main__":
     unittest.main()

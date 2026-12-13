@@ -213,6 +213,7 @@ type Attempt struct {
 	TimingMS            int
 	PeakMemoryMB        *float64
 	MemoryScope         string
+	LoadCapped          bool
 	ErrorKind           *string
 	ErrorMessage        *string
 	ScreenshotID        *string
@@ -266,6 +267,7 @@ type SnapshotAttempt struct {
 	TimingMS        int      `json:"timing_ms"`
 	PeakMemoryMB    *float64 `json:"peak_memory_mb,omitempty"`
 	MemoryScope     string   `json:"memory_scope"`
+	LoadCapped      bool     `json:"load_capped,omitempty"`
 }
 
 // FlaggedVerdict represents a row in `bench.flagged_verdicts`.

@@ -6,16 +6,25 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import {
+  LOAD_CAP_MS,
+  NetworkIdleTracker,
+  SETTLE_CAP_MS,
+  SETTLE_QUIET_MS,
+  buildScrapeResponse,
   classifyErrorKind,
+  computeLoadTimeoutMs,
+  computeSettleTimeoutMs,
   createAdapterServer,
   encodeScreenshotWebpB64,
   extractHtmlMetadata,
   filterHeadersSubset,
+  navigateAndCapturePlaywright,
   normalizeToolVersion,
   parseProxyUrl,
   parseWebpDimensions,
   resolvePackageVersion,
   scrubProxyCredentials,
+  waitForNetworkQuiet,
 } from "./node_runtime.mjs";
 import { createFirecrawlScrapeFn } from "../firecrawl/app.mjs";
 
@@ -1828,4 +1837,104 @@ test("/healthz toolVersion callback never overlaps an active or disconnected scr
   } finally {
     await close();
   }
+});
+
+test("shared readiness policy enforces LOAD_CAP_MS, SETTLE_QUIET_MS, SETTLE_CAP_MS, and load_capped", async () => {
+  assert.equal(LOAD_CAP_MS, 25_000);
+  assert.equal(SETTLE_QUIET_MS, 500);
+  assert.equal(SETTLE_CAP_MS, 2_500);
+
+  const now = Date.now();
+  const load60 = computeLoadTimeoutMs(now + 60_000, 60_000);
+  assert.ok(load60 <= LOAD_CAP_MS && load60 >= LOAD_CAP_MS - 50, `unexpected load60=${load60}`);
+  assert.ok(computeLoadTimeoutMs(now + 5_000, 5_000) < 4_500);
+
+  assert.equal(computeSettleTimeoutMs(now + 10_000), SETTLE_CAP_MS);
+  assert.equal(computeSettleTimeoutMs(now + 1_000), 0);
+
+  // NetworkIdleTracker quiet window.
+  const tracker = new NetworkIdleTracker(1000);
+  tracker.onRequestStarted("req-1", 1100);
+  assert.equal(tracker.isQuiet(2000, 500), false);
+  tracker.onRequestFinished("req-1", 2000);
+  assert.equal(tracker.isQuiet(2300, 500), false);
+  assert.equal(tracker.isQuiet(2550, 500), true);
+
+  // waitForNetworkQuiet finishes promptly once quiet (no unconditional fixed sleeps).
+  const tQuiet = Date.now();
+  const quietTracker = new NetworkIdleTracker(tQuiet);
+  await waitForNetworkQuiet(quietTracker, tQuiet + 10_000, {
+    settleQuietMs: 60,
+    settleCapMs: 500,
+    pollStepMs: 20,
+  });
+  const quietElapsed = Date.now() - tQuiet;
+  assert.ok(quietElapsed >= 45 && quietElapsed < 350, `quietElapsed=${quietElapsed}ms`);
+
+  // waitForNetworkQuiet caps at settleCapMs when a request stays inflight.
+  const tBusy = Date.now();
+  const busyTracker = new NetworkIdleTracker(tBusy);
+  busyTracker.onRequestStarted("beacon-1", tBusy);
+  await waitForNetworkQuiet(busyTracker, tBusy + 10_000, {
+    settleQuietMs: 50,
+    settleCapMs: 120,
+    pollStepMs: 20,
+  });
+  const busyElapsed = Date.now() - tBusy;
+  assert.ok(busyElapsed >= 95 && busyElapsed < 400, `busyElapsed=${busyElapsed}ms`);
+
+  // navigateAndCapturePlaywright caps goto at LOAD_CAP_MS, rescues DOM, sets load_capped=true, and skips networkidle.
+  let seenGotoTimeout = 0;
+  let networkIdleCalled = false;
+  const listeners = [];
+  const mainFrame = {};
+  const fakePage = {
+    url: () => "https://example.com/slow",
+    mainFrame: () => mainFrame,
+    on(ev, fn) {
+      if (ev === "response") listeners.push(fn);
+    },
+    async goto(_url, opts) {
+      seenGotoTimeout = opts.timeout;
+      for (const fn of listeners) {
+        fn({
+          status: () => 200,
+          url: () => "https://example.com/slow",
+          headers: () => ({ "content-type": "text/html" }),
+          request: () => ({ frame: () => mainFrame }),
+        });
+      }
+      throw new Error(`TimeoutError: page.goto: Timeout ${opts.timeout}ms exceeded`);
+    },
+    async waitForLoadState(state) {
+      if (state === "networkidle") networkIdleCalled = true;
+    },
+    async content() {
+      return `<html><head><title>Slow</title></head><body>${"body ".repeat(60)}</body></html>`;
+    },
+    async evaluate() {
+      return {
+        html: `<html><head><title>Slow</title></head><body>${"body ".repeat(60)}</body></html>`,
+        innerText: "Slow page content ".repeat(20),
+        title: "Slow",
+        url: "https://example.com/slow",
+      };
+    },
+  };
+
+  const req = { url: "https://example.com/slow", timeout_ms: 60_000, capture_screenshot: false };
+  const res = await navigateAndCapturePlaywright(fakePage, req, { maxChallengeSettleMs: 0 });
+  assert.equal(res.load_capped, true);
+  assert.ok(seenGotoTimeout <= LOAD_CAP_MS, `seenGotoTimeout=${seenGotoTimeout}`);
+  assert.equal(networkIdleCalled, false);
+
+  const wire = await buildScrapeResponse({
+    req,
+    rawResult: res,
+    timingMs: 150,
+    peakMemoryMb: 40,
+    memoryScope: "container_cgroup",
+    supportsScreenshots: false,
+  });
+  assert.equal(wire.load_capped, true);
 });

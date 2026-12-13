@@ -773,7 +773,7 @@ function writeJson(res, statusCode, payload) {
   res.end(body);
 }
 
-async function buildScrapeResponse({
+export async function buildScrapeResponse({
   req,
   rawResult,
   timingMs,
@@ -869,6 +869,7 @@ async function buildScrapeResponse({
     timing_ms: Math.max(1, Math.round(timingMs)),
     peak_memory_mb: peakMemoryMb,
     memory_scope: memoryScope,
+    load_capped: Boolean(r.load_capped ?? r.loadCapped ?? false),
     error_kind: errorKind,
     error_message: errorMessage,
   };
@@ -1085,6 +1086,9 @@ export function serveAdapter({
 // Shared browser navigation, challenge-settle & final-response helpers
 // ---------------------------------------------------------------------------
 
+export const LOAD_CAP_MS = 25_000;
+export const SETTLE_QUIET_MS = 500;
+export const SETTLE_CAP_MS = 2_500;
 export const CHALLENGE_SETTLE_MAX_MS = 18_000;
 const CHALLENGE_STATUSES = new Set([202, 403, 405, 429, 503]);
 const CHALLENGE_HEADERS = new Set([
@@ -1337,16 +1341,117 @@ function resolveResponseMeta(tracker, initialResponse) {
   return { status, headers };
 }
 
-function computeGotoTimeoutMs(deadlineMs, timeoutMs) {
+export function computeLoadTimeoutMs(deadlineMs, timeoutMs, loadCapMs = LOAD_CAP_MS) {
   const remMs = deadlineMs - Date.now();
   if (remMs <= 0) {
     return 0;
   }
   const reserveMs = Math.min(4000, Math.max(1500, Math.floor(timeoutMs * 0.15)));
-  if (remMs > reserveMs + 500) {
-    return remMs - reserveMs;
+  const availMs =
+    remMs > reserveMs + 500
+      ? remMs - reserveMs
+      : Math.max(1, Math.min(remMs, remMs >= 2 ? Math.floor(remMs / 2) : remMs));
+  return Math.min(availMs, Math.max(1, Number(loadCapMs) || LOAD_CAP_MS));
+}
+
+function computeGotoTimeoutMs(deadlineMs, timeoutMs) {
+  return computeLoadTimeoutMs(deadlineMs, timeoutMs);
+}
+
+export function computeSettleTimeoutMs(
+  deadlineMs,
+  { settleCapMs = SETTLE_CAP_MS, minRemainingMs = 1500 } = {},
+) {
+  const remMs = deadlineMs - Date.now();
+  if (remMs <= minRemainingMs) {
+    return 0;
   }
-  return Math.max(1, Math.min(remMs, remMs >= 2 ? Math.floor(remMs / 2) : remMs));
+  const capMs = Math.max(1, Number(settleCapMs) || SETTLE_CAP_MS);
+  const usableMs = Math.max(1, remMs - 1000);
+  return Math.min(capMs, usableMs);
+}
+
+export class NetworkIdleTracker {
+  constructor(nowMs = Date.now()) {
+    this._inflight = new Set();
+    this._lastActivityMs = nowMs;
+  }
+
+  onRequestStarted(requestId, nowMs = Date.now()) {
+    if (requestId !== undefined && requestId !== null && String(requestId) !== "") {
+      this._inflight.add(String(requestId));
+    }
+    this._lastActivityMs = nowMs;
+  }
+
+  onRequestFinished(requestId, nowMs = Date.now()) {
+    if (requestId !== undefined && requestId !== null && String(requestId) !== "") {
+      this._inflight.delete(String(requestId));
+    }
+    this._lastActivityMs = nowMs;
+  }
+
+  onActivity(nowMs = Date.now()) {
+    this._lastActivityMs = nowMs;
+  }
+
+  beginSettle(nowMs = Date.now()) {
+    if (nowMs > this._lastActivityMs) {
+      this._lastActivityMs = nowMs;
+    }
+  }
+
+  get inflightCount() {
+    return this._inflight.size;
+  }
+
+  isQuiet(nowMs = Date.now(), quietMs = SETTLE_QUIET_MS) {
+    return this._inflight.size === 0 && nowMs - this._lastActivityMs >= quietMs;
+  }
+
+  timeUntilQuietMs(nowMs = Date.now(), quietMs = SETTLE_QUIET_MS) {
+    if (this._inflight.size > 0) {
+      return Math.max(20, quietMs);
+    }
+    return Math.max(0, quietMs - (nowMs - this._lastActivityMs));
+  }
+}
+
+export async function waitForNetworkQuiet(
+  tracker,
+  deadlineMs,
+  {
+    settleQuietMs = SETTLE_QUIET_MS,
+    settleCapMs = SETTLE_CAP_MS,
+    pollStepMs = 50,
+    minRemainingMs = 1500,
+    waitStep = null,
+  } = {},
+) {
+  const settleMs = computeSettleTimeoutMs(deadlineMs, { settleCapMs, minRemainingMs });
+  if (settleMs <= 0 || !tracker) {
+    return;
+  }
+  const quietMs = Math.max(10, Number(settleQuietMs) || SETTLE_QUIET_MS);
+  const stepCap = Math.max(10, Number(pollStepMs) || 50);
+  tracker.beginSettle();
+  const settleDeadline = Math.min(deadlineMs, Date.now() + settleMs);
+  const sleeper =
+    typeof waitStep === "function"
+      ? waitStep
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  while (Date.now() < settleDeadline) {
+    if (tracker.isQuiet(Date.now(), quietMs)) {
+      return;
+    }
+    const rem = settleDeadline - Date.now();
+    if (rem <= 0) {
+      return;
+    }
+    const hint = tracker.timeUntilQuietMs(Date.now(), quietMs);
+    await sleeper(Math.min(stepCap, rem, Math.max(10, hint)));
+  }
 }
 
 function readPageUrlSafe(page) {
@@ -1531,6 +1636,9 @@ export async function navigateAndCapturePlaywright(
     deadlineMs = null,
     maxChallengeSettleMs = CHALLENGE_SETTLE_MAX_MS,
     allowScreenshot = true,
+    loadCapped = false,
+    loadCapMs = LOAD_CAP_MS,
+    settleCapMs = SETTLE_CAP_MS,
   } = {},
 ) {
   const timeoutMs = Math.max(50, Number(req.timeout_ms) || DEFAULT_TIMEOUT_MS);
@@ -1538,10 +1646,10 @@ export async function navigateAndCapturePlaywright(
   const state = tracker || attachMainFrameResponseTracker(page);
 
   let response = initialResponse;
-  let navTimedOut = false;
+  let hitLoadCap = Boolean(loadCapped);
   let partialHtml = "";
   if (!skipGoto) {
-    const gotoTimeout = computeGotoTimeoutMs(deadline, timeoutMs);
+    const gotoTimeout = computeLoadTimeoutMs(deadline, timeoutMs, loadCapMs);
     if (gotoTimeout <= 0) {
       throw new Error("TimeoutError: scrape deadline exceeded before navigation");
     }
@@ -1554,7 +1662,7 @@ export async function navigateAndCapturePlaywright(
       if (!isTimeoutError(err)) {
         throw err;
       }
-      navTimedOut = true;
+      hitLoadCap = true;
       const curUrl = readPageUrlSafe(page);
       try {
         partialHtml = await safePageContent(page, 2, deadline);
@@ -1570,9 +1678,8 @@ export async function navigateAndCapturePlaywright(
     }
   }
 
-  const remMs = deadline - Date.now();
-  if (!navTimedOut && remMs > 1500 && typeof page.waitForLoadState === "function") {
-    const idleMs = Math.min(3000, Math.max(500, Math.floor(remMs / 4)));
+  const idleMs = hitLoadCap ? 0 : computeSettleTimeoutMs(deadline, { settleCapMs });
+  if (idleMs > 0 && typeof page.waitForLoadState === "function") {
     await page.waitForLoadState("networkidle", { timeout: idleMs }).catch(() => {});
   }
 
@@ -1628,7 +1735,7 @@ export async function navigateAndCapturePlaywright(
   let snapshot = await captureFrameSnapshot({
     retries: 3,
     fallbackHtml: partialHtml,
-    allowContentFallback: !(navTimedOut && partialHtml),
+    allowContentFallback: !(hitLoadCap && partialHtml),
   });
 
   const reserveMs = Math.min(2000, Math.floor(timeoutMs * 0.15));
@@ -1806,5 +1913,6 @@ export async function navigateAndCapturePlaywright(
     headers_subset: headersSubset,
     html: snapshot.html,
     screenshot_bytes: screenshotBytes,
+    load_capped: hitLoadCap,
   };
 }

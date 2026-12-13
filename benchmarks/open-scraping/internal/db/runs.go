@@ -780,7 +780,7 @@ func (s *Store) insertAttemptIdempotent(
 			timing_ms, peak_memory_mb, memory_scope,
 			error_kind, error_message,
 			screenshot_id, screenshot_expires_at, screenshot_pinned,
-			evidence_quality
+			evidence_quality, load_capped
 		) VALUES (
 			$1::uuid, $2, $3, $4,
 			$5, $6, $7, $8,
@@ -789,7 +789,7 @@ func (s *Store) insertAttemptIdempotent(
 			$16, $17, $18,
 			$19, $20,
 			$21, $22, $23,
-			$24
+			$24, $25
 		)
 		ON CONFLICT (run_id, contender_slug, COALESCE(target_id, 0), md5(target_url)) DO NOTHING
 		RETURNING id
@@ -818,6 +818,7 @@ func (s *Store) insertAttemptIdempotent(
 		a.ScreenshotExpiresAt,
 		a.ScreenshotPinned,
 		string(evidenceQuality),
+		a.LoadCapped,
 	).Scan(&id)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -873,7 +874,7 @@ func (s *Store) ListAttemptsByRun(ctx context.Context, runID string) ([]Attempt,
 			verdict, verdict_source, COALESCE(verdict_reason, ''), evidence_quality,
 			judge_model, confidence,
 			http_status, final_url, title, content_type, body_bytes,
-			timing_ms, peak_memory_mb, memory_scope,
+			timing_ms, peak_memory_mb, memory_scope, load_capped,
 			error_kind, screenshot_id, screenshot_expires_at, screenshot_pinned, created_at
 		FROM bench.attempts
 		WHERE run_id = $1::uuid
@@ -907,6 +908,7 @@ func (s *Store) ListAttemptsByRun(ctx context.Context, runID string) ([]Attempt,
 			&a.TimingMS,
 			&a.PeakMemoryMB,
 			&a.MemoryScope,
+			&a.LoadCapped,
 			&a.ErrorKind,
 			&a.ScreenshotID,
 			&a.ScreenshotExpiresAt,
@@ -1045,7 +1047,8 @@ func (s *Store) ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]
 			a.http_status,
 			a.timing_ms,
 			a.peak_memory_mb,
-			a.memory_scope
+			a.memory_scope,
+			a.load_capped
 		FROM bench.attempts a
 		LEFT JOIN bench.targets t ON t.id = a.target_id
 		WHERE a.run_id = $1::uuid
@@ -1072,6 +1075,7 @@ func (s *Store) ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]
 			&item.TimingMS,
 			&item.PeakMemoryMB,
 			&item.MemoryScope,
+			&item.LoadCapped,
 		); err != nil {
 			return nil, fmt.Errorf("scan snapshot attempt: %w", err)
 		}

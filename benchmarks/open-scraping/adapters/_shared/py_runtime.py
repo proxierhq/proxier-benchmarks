@@ -153,6 +153,7 @@ class ScrapeResult:
     screenshot_webp_b64: str = ""
     html: str = ""
     visible_text_is_rendered: bool = False
+    load_capped: bool = False
 
 
 def parse_bind_addr(raw: str | None) -> tuple[str, int]:
@@ -738,6 +739,7 @@ def _build_scrape_response(
             screenshot_webp_b64=str(raw_result.get("screenshot_webp_b64", "") or ""),
             html=str(raw_result.get("html", "") or ""),
             visible_text_is_rendered=bool(raw_result.get("visible_text_is_rendered", False)),
+            load_capped=bool(raw_result.get("load_capped", False)),
         )
     else:
         res = ScrapeResult()
@@ -805,6 +807,7 @@ def _build_scrape_response(
         "timing_ms": max(1, int(timing_ms)),
         "peak_memory_mb": peak_memory_mb,
         "memory_scope": memory_scope,
+        "load_capped": bool(res.load_capped),
         "error_kind": error_kind,
         "error_message": error_message,
     }
@@ -1025,6 +1028,9 @@ def serve_adapter(
 # Shared browser navigation, challenge-settle & final-response helpers
 # ---------------------------------------------------------------------------
 
+LOAD_CAP_MS = 25_000
+SETTLE_QUIET_MS = 500
+SETTLE_CAP_MS = 2_500
 CHALLENGE_SETTLE_MAX_SEC = 18.0
 _CHALLENGE_STATUSES = frozenset({202, 403, 405, 429, 503})
 _CHALLENGE_HEADERS = frozenset(
@@ -1496,15 +1502,241 @@ def safe_page_content_sync(page: Any, *, retries: int = 3, deadline: float | Non
     return ""
 
 
-def _compute_goto_timeout_ms(hard_deadline: float, timeout_sec: float) -> int:
-    """Compute a navigation timeout that reserves capture budget inside hard_deadline."""
+def compute_load_timeout_ms(
+    hard_deadline: float,
+    timeout_sec: float,
+    *,
+    load_cap_ms: int = LOAD_CAP_MS,
+) -> int:
+    """Compute a navigation/load timeout bounded by LOAD_CAP_MS while reserving capture budget."""
     rem_ms = int((hard_deadline - time.monotonic()) * 1000)
     if rem_ms <= 0:
         return 0
     reserve_ms = min(4000, max(1500, int(timeout_sec * 1000 * 0.15)))
     if rem_ms > reserve_ms + 500:
-        return rem_ms - reserve_ms
-    return max(1, min(rem_ms, rem_ms // 2 if rem_ms >= 2 else rem_ms))
+        avail_ms = rem_ms - reserve_ms
+    else:
+        avail_ms = max(1, min(rem_ms, rem_ms // 2 if rem_ms >= 2 else rem_ms))
+    cap_ms = max(1, int(load_cap_ms))
+    return min(avail_ms, cap_ms)
+
+
+def _compute_goto_timeout_ms(hard_deadline: float, timeout_sec: float) -> int:
+    """Backwards-compatible alias for compute_load_timeout_ms."""
+    return compute_load_timeout_ms(hard_deadline, timeout_sec)
+
+
+def compute_settle_timeout_ms(
+    hard_deadline: float,
+    *,
+    settle_cap_ms: int = SETTLE_CAP_MS,
+    min_remaining_ms: int = 1500,
+) -> int:
+    """Compute the post-load network-quiet settle budget bounded by SETTLE_CAP_MS."""
+    rem_ms = int((hard_deadline - time.monotonic()) * 1000)
+    if rem_ms <= min_remaining_ms:
+        return 0
+    cap_ms = max(1, int(settle_cap_ms))
+    usable_ms = max(1, rem_ms - 1000)
+    return min(cap_ms, usable_ms)
+
+
+class CDPNetworkIdleTracker:
+    """Tracks inflight CDP network requests to detect a quiet window (SETTLE_QUIET_MS)."""
+
+    def __init__(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        self._inflight: set[str] = set()
+        self._last_activity: float = ts
+
+    def on_request_started(self, request_id: str, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        if request_id:
+            self._inflight.add(str(request_id))
+        self._last_activity = ts
+
+    def on_request_finished(self, request_id: str, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        if request_id:
+            self._inflight.discard(str(request_id))
+        self._last_activity = ts
+
+    def on_activity(self, now: float | None = None) -> None:
+        self._last_activity = time.monotonic() if now is None else float(now)
+
+    def begin_settle(self, now: float | None = None) -> None:
+        """Start the post-load quiet window while preserving any currently inflight requests."""
+        ts = time.monotonic() if now is None else float(now)
+        if ts > self._last_activity:
+            self._last_activity = ts
+
+    @property
+    def inflight_count(self) -> int:
+        return len(self._inflight)
+
+    def is_quiet(self, now: float | None = None, *, quiet_sec: float = SETTLE_QUIET_MS / 1000.0) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        return len(self._inflight) == 0 and (ts - self._last_activity) >= quiet_sec
+
+    def time_until_quiet(self, now: float | None = None, *, quiet_sec: float = SETTLE_QUIET_MS / 1000.0) -> float:
+        ts = time.monotonic() if now is None else float(now)
+        if self._inflight:
+            return max(0.02, quiet_sec)
+        return max(0.0, quiet_sec - (ts - self._last_activity))
+
+
+def wait_for_cdp_readiness_sync(
+    *,
+    hard_deadline: float,
+    timeout_sec: float,
+    is_loaded: Callable[[], bool],
+    drain_step: Callable[[float], None],
+    network_tracker: CDPNetworkIdleTracker | None = None,
+    eval_ready_state: Callable[[], str | None] | None = None,
+    is_network_idle: Callable[[], bool] | None = None,
+    load_cap_ms: int = LOAD_CAP_MS,
+    settle_quiet_ms: int = SETTLE_QUIET_MS,
+    settle_cap_ms: int = SETTLE_CAP_MS,
+    poll_step_sec: float = 0.05,
+    ready_state_interval_sec: float = 0.2,
+) -> bool:
+    """Shared synchronous CDP readiness policy:
+
+    1. Wait for `load` (or `document.readyState === "complete"` fallback) capped at LOAD_CAP_MS.
+       Never fails when the cap is hit; records `load_capped=True` and continues.
+    2. Wait for network quiet (SETTLE_QUIET_MS with zero inflight requests, or `is_network_idle()`),
+       capped at SETTLE_CAP_MS. Zero unconditional fixed sleeps.
+
+    Returns `load_capped` (True iff the load wait hit its cap before load/complete fired).
+    """
+    load_ms = compute_load_timeout_ms(hard_deadline, timeout_sec, load_cap_ms=load_cap_ms)
+    load_deadline = min(hard_deadline, time.monotonic() + load_ms / 1000.0)
+    loaded = bool(is_loaded())
+    last_ready_check = 0.0
+    step_cap = max(0.01, float(poll_step_sec))
+
+    while not loaded and time.monotonic() < load_deadline:
+        rem = load_deadline - time.monotonic()
+        if rem <= 0:
+            break
+        drain_step(min(step_cap, rem))
+        loaded = bool(is_loaded())
+        if not loaded and eval_ready_state is not None:
+            now = time.monotonic()
+            if (now - last_ready_check) >= ready_state_interval_sec:
+                last_ready_check = now
+                try:
+                    if str(eval_ready_state() or "").strip().lower() == "complete":
+                        loaded = True
+                        break
+                except Exception:
+                    pass
+
+    if not loaded and eval_ready_state is not None and time.monotonic() < hard_deadline:
+        try:
+            if str(eval_ready_state() or "").strip().lower() == "complete":
+                loaded = True
+        except Exception:
+            pass
+
+    load_capped = not loaded
+
+    settle_ms = 0 if load_capped else compute_settle_timeout_ms(hard_deadline, settle_cap_ms=settle_cap_ms)
+    if settle_ms > 0 and (network_tracker is not None or is_network_idle is not None):
+        quiet_sec = max(0.01, settle_quiet_ms / 1000.0)
+        if network_tracker is not None:
+            network_tracker.begin_settle()
+        settle_deadline = min(hard_deadline, time.monotonic() + settle_ms / 1000.0)
+        while time.monotonic() < settle_deadline:
+            if is_network_idle is not None and is_network_idle():
+                break
+            if network_tracker is not None and network_tracker.is_quiet(quiet_sec=quiet_sec):
+                break
+            rem = settle_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            wait_hint = (
+                network_tracker.time_until_quiet(quiet_sec=quiet_sec)
+                if network_tracker is not None
+                else step_cap
+            )
+            drain_step(min(step_cap, rem, max(0.01, wait_hint)))
+
+    return load_capped
+
+
+async def wait_for_cdp_readiness_async(
+    *,
+    hard_deadline: float,
+    timeout_sec: float,
+    is_loaded: Callable[[], bool],
+    wait_step: Callable[[float], Any],
+    network_tracker: CDPNetworkIdleTracker | None = None,
+    eval_ready_state: Callable[[], Any] | None = None,
+    is_network_idle: Callable[[], bool] | None = None,
+    load_cap_ms: int = LOAD_CAP_MS,
+    settle_quiet_ms: int = SETTLE_QUIET_MS,
+    settle_cap_ms: int = SETTLE_CAP_MS,
+    poll_step_sec: float = 0.05,
+    ready_state_interval_sec: float = 0.2,
+) -> bool:
+    """Async counterpart to wait_for_cdp_readiness_sync for async CDP adapters."""
+    load_ms = compute_load_timeout_ms(hard_deadline, timeout_sec, load_cap_ms=load_cap_ms)
+    load_deadline = min(hard_deadline, time.monotonic() + load_ms / 1000.0)
+    loaded = bool(is_loaded())
+    last_ready_check = 0.0
+    step_cap = max(0.01, float(poll_step_sec))
+
+    while not loaded and time.monotonic() < load_deadline:
+        rem = load_deadline - time.monotonic()
+        if rem <= 0:
+            break
+        await wait_step(min(step_cap, rem))
+        loaded = bool(is_loaded())
+        if not loaded and eval_ready_state is not None:
+            now = time.monotonic()
+            if (now - last_ready_check) >= ready_state_interval_sec:
+                last_ready_check = now
+                try:
+                    state = await eval_ready_state()
+                    if str(state or "").strip().lower() == "complete":
+                        loaded = True
+                        break
+                except Exception:
+                    pass
+
+    if not loaded and eval_ready_state is not None and time.monotonic() < hard_deadline:
+        try:
+            state = await eval_ready_state()
+            if str(state or "").strip().lower() == "complete":
+                loaded = True
+        except Exception:
+            pass
+
+    load_capped = not loaded
+
+    settle_ms = 0 if load_capped else compute_settle_timeout_ms(hard_deadline, settle_cap_ms=settle_cap_ms)
+    if settle_ms > 0 and (network_tracker is not None or is_network_idle is not None):
+        quiet_sec = max(0.01, settle_quiet_ms / 1000.0)
+        if network_tracker is not None:
+            network_tracker.begin_settle()
+        settle_deadline = min(hard_deadline, time.monotonic() + settle_ms / 1000.0)
+        while time.monotonic() < settle_deadline:
+            if is_network_idle is not None and is_network_idle():
+                break
+            if network_tracker is not None and network_tracker.is_quiet(quiet_sec=quiet_sec):
+                break
+            rem = settle_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            wait_hint = (
+                network_tracker.time_until_quiet(quiet_sec=quiet_sec)
+                if network_tracker is not None
+                else step_cap
+            )
+            await wait_step(min(step_cap, rem, max(0.01, wait_hint)))
+
+    return load_capped
 
 
 def _iter_tagged_pids(worker_tag: str, *, deadline: float | None = None) -> Iterable[int]:
@@ -1856,6 +2088,7 @@ def run_scrape_in_subprocess(
                     screenshot_webp_b64=str(r.get("screenshot_webp_b64") or ""),
                     html=str(r.get("html") or ""),
                     visible_text_is_rendered=bool(r.get("visible_text_is_rendered", False)),
+                    load_capped=bool(r.get("load_capped", False)),
                 )
             if isinstance(data, dict) and data.get("ok") is False:
                 err_kind = str(data.get("error_kind") or "scrape_error")
@@ -1928,6 +2161,7 @@ def run_worker_cli(worker_fn: Callable[[ScrapeRequest], ScrapeResult], argv: Seq
                 "screenshot_webp_b64": str(res.screenshot_webp_b64 or ""),
                 "html": str(res.html or ""),
                 "visible_text_is_rendered": bool(res.visible_text_is_rendered),
+                "load_capped": bool(res.load_capped),
             },
         }
     except Exception as exc:
@@ -2257,19 +2491,23 @@ def navigate_and_capture_playwright_sync(
     tracker: dict[str, Any] | None = None,
     deadline: float | None = None,
     max_challenge_settle_sec: float = CHALLENGE_SETTLE_MAX_SEC,
+    load_capped: bool = False,
+    load_cap_ms: int = LOAD_CAP_MS,
+    settle_cap_ms: int = SETTLE_CAP_MS,
 ) -> ScrapeResult:
-    """Navigate (unless skip_goto=True), track final main-frame response, wait for
-    load + networkidle + bounded challenge settle, and safely capture synchronized
-    HTML, rendered innerText, metadata & screenshot."""
+    """Navigate (unless skip_goto=True), track final main-frame response, apply the
+    shared readiness policy (LOAD_CAP_MS load wait + SETTLE_CAP_MS networkidle settle
+    + bounded challenge settle), and safely capture synchronized HTML, rendered
+    innerText, metadata & screenshot."""
     timeout_sec = max(0.05, req.timeout_ms / 1000.0)
     hard_deadline = deadline if deadline is not None else (time.monotonic() + timeout_sec)
     state = tracker if tracker is not None else attach_main_frame_response_tracker(page)
 
     response = initial_response
-    nav_timed_out = False
+    hit_load_cap = bool(load_capped)
     partial_html = ""
     if not skip_goto:
-        goto_ms = _compute_goto_timeout_ms(hard_deadline, timeout_sec)
+        goto_ms = compute_load_timeout_ms(hard_deadline, timeout_sec, load_cap_ms=load_cap_ms)
         if goto_ms <= 0:
             raise TimeoutError("scrape deadline exceeded before navigation")
         try:
@@ -2277,7 +2515,7 @@ def navigate_and_capture_playwright_sync(
         except Exception as exc:
             if not is_timeout_error(exc):
                 raise
-            nav_timed_out = True
+            hit_load_cap = True
             cur_url = _read_page_url_safe(page)
             try:
                 partial_html = safe_page_content_sync(page, retries=2, deadline=hard_deadline)
@@ -2288,10 +2526,10 @@ def navigate_and_capture_playwright_sync(
             ):
                 raise
 
-    # Best-effort networkidle settle within remaining budget (skip when load already timed out).
-    rem_ms = int((hard_deadline - time.monotonic()) * 1000)
-    if not nav_timed_out and rem_ms > 1500:
-        idle_ms = min(3000, max(500, rem_ms // 4))
+    # Shared post-load network-quiet settle (500ms quiet window, capped at SETTLE_CAP_MS;
+    # skipped when load already hit LOAD_CAP_MS so capped pages do not burn extra settle time).
+    idle_ms = 0 if hit_load_cap else compute_settle_timeout_ms(hard_deadline, settle_cap_ms=settle_cap_ms)
+    if idle_ms > 0:
         try:
             page.wait_for_load_state("networkidle", timeout=idle_ms)
         except Exception:
@@ -2351,7 +2589,7 @@ def navigate_and_capture_playwright_sync(
     snapshot = _capture_frame_snapshot(
         retries=3,
         fallback_html=partial_html,
-        allow_content_fallback=not (nav_timed_out and bool(partial_html)),
+        allow_content_fallback=not (hit_load_cap and bool(partial_html)),
     )
 
     # Bounded challenge-settle loop (up to max_challenge_settle_sec within hard_deadline).
@@ -2507,6 +2745,7 @@ def navigate_and_capture_playwright_sync(
         headers_subset=headers_subset,
         html=html_text,
         screenshot_bytes=screenshot_bytes,
+        load_capped=hit_load_cap,
     )
 
 
@@ -2519,6 +2758,9 @@ async def navigate_and_capture_playwright_async(
     tracker: dict[str, Any] | None = None,
     deadline: float | None = None,
     max_challenge_settle_sec: float = CHALLENGE_SETTLE_MAX_SEC,
+    load_capped: bool = False,
+    load_cap_ms: int = LOAD_CAP_MS,
+    settle_cap_ms: int = SETTLE_CAP_MS,
 ) -> ScrapeResult:
     """Async counterpart to navigate_and_capture_playwright_sync."""
     import asyncio
@@ -2528,10 +2770,10 @@ async def navigate_and_capture_playwright_async(
     state = tracker if tracker is not None else attach_main_frame_response_tracker(page)
 
     response = initial_response
-    nav_timed_out = False
+    hit_load_cap = bool(load_capped)
     partial_html = ""
     if not skip_goto:
-        goto_ms = _compute_goto_timeout_ms(hard_deadline, timeout_sec)
+        goto_ms = compute_load_timeout_ms(hard_deadline, timeout_sec, load_cap_ms=load_cap_ms)
         if goto_ms <= 0:
             raise TimeoutError("scrape deadline exceeded before navigation")
         try:
@@ -2539,7 +2781,7 @@ async def navigate_and_capture_playwright_async(
         except Exception as exc:
             if not is_timeout_error(exc):
                 raise
-            nav_timed_out = True
+            hit_load_cap = True
             cur_url = _read_page_url_safe(page)
             try:
                 partial_html = await safe_page_content_async(page, retries=2, deadline=hard_deadline)
@@ -2550,9 +2792,8 @@ async def navigate_and_capture_playwright_async(
             ):
                 raise
 
-    rem_ms = int((hard_deadline - time.monotonic()) * 1000)
-    if not nav_timed_out and rem_ms > 1500:
-        idle_ms = min(3000, max(500, rem_ms // 4))
+    idle_ms = 0 if hit_load_cap else compute_settle_timeout_ms(hard_deadline, settle_cap_ms=settle_cap_ms)
+    if idle_ms > 0:
         try:
             await page.wait_for_load_state("networkidle", timeout=idle_ms)
         except Exception:
@@ -2612,7 +2853,7 @@ async def navigate_and_capture_playwright_async(
     snapshot = await _capture_frame_snapshot(
         retries=3,
         fallback_html=partial_html,
-        allow_content_fallback=not (nav_timed_out and bool(partial_html)),
+        allow_content_fallback=not (hit_load_cap and bool(partial_html)),
     )
 
     reserve_sec = min(2.0, timeout_sec * 0.15)
@@ -2761,4 +3002,5 @@ async def navigate_and_capture_playwright_async(
         headers_subset=headers_subset,
         html=html_text,
         screenshot_bytes=screenshot_bytes,
+        load_capped=hit_load_cap,
     )
