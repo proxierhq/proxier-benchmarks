@@ -2127,17 +2127,14 @@ func TestMigration0012RetireDuplicateTargetsV2(t *testing.T) {
 		t.Fatalf("CreateRun: %v", err)
 	}
 	retiredShot := "dddddddddddddddddddddddddddddddd"
-	if _, _, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
-		RunID:         run.ID,
-		ContenderSlug: contenders[0].Slug,
-		TargetID:      &retiredID,
-		TargetURL:     "https://www.kidsfootlocker.com/products",
-		Verdict:       "blocked",
-		VerdictSource: "tier1",
-		TimingMS:      500,
-		ScreenshotID:  &retiredShot,
-	}); err != nil {
-		t.Fatalf("InsertAttemptIdempotent: %v", err)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO bench.attempts (
+			run_id, contender_slug, target_id, target_url,
+			verdict, verdict_source, timing_ms, memory_scope,
+			screenshot_id, evidence_quality
+		) VALUES ($1::uuid, $2, $3, $4, 'blocked', 'tier1', 500, 'container_cgroup', $5, 'unknown')
+	`, run.ID, contenders[0].Slug, retiredID, "https://www.kidsfootlocker.com/products", retiredShot); err != nil {
+		t.Fatalf("insert pre-0012 historical attempt: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO bench.run_contender_rollups
@@ -2615,5 +2612,91 @@ func TestFinalizeRunWithClaimIntegration(t *testing.T) {
 	}
 	if gotRun.Status != "completed" || gotRun.CompletedAt == nil {
 		t.Fatalf("run after active finalize = (status=%q, completedAt=%v), want completed", gotRun.Status, gotRun.CompletedAt)
+	}
+}
+
+func TestMigration0015AttemptLoadCapped(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping Postgres integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pool := openDisposableTestPool(t, dsn)
+	if _, err := db.Migrate(ctx, pool); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	contenders, err := seed.LoadContendersFile("../../seeds/contenders.json")
+	if err != nil {
+		t.Fatalf("LoadContendersFile: %v", err)
+	}
+	targets, err := seed.LoadTargetsFile("../../seeds/targets.json")
+	if err != nil {
+		t.Fatalf("LoadTargetsFile: %v", err)
+	}
+	if err := seed.UpsertAll(ctx, pool, contenders, targets); err != nil {
+		t.Fatalf("seed.UpsertAll: %v", err)
+	}
+
+	store := db.NewStore(pool)
+	run, err := store.CreateRun(ctx, db.Run{
+		RunType:        "daily",
+		Status:         "running",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	if _, _, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
+		RunID:         run.ID,
+		ContenderSlug: contenders[0].Slug,
+		TargetURL:     "https://example.com/normal",
+		Verdict:       "pass",
+		VerdictSource: "tier1",
+		TimingMS:      1200,
+		MemoryScope:   "container_cgroup",
+		LoadCapped:    false,
+	}); err != nil {
+		t.Fatalf("insert normal attempt: %v", err)
+	}
+	if _, _, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
+		RunID:         run.ID,
+		ContenderSlug: contenders[0].Slug,
+		TargetURL:     "https://example.com/capped",
+		Verdict:       "pass",
+		VerdictSource: "tier1",
+		TimingMS:      25100,
+		MemoryScope:   "container_cgroup",
+		LoadCapped:    true,
+	}); err != nil {
+		t.Fatalf("insert capped attempt: %v", err)
+	}
+
+	attempts, err := store.ListAttemptsByRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("ListAttemptsByRun: %v", err)
+	}
+	if len(attempts) != 2 || attempts[0].LoadCapped || !attempts[1].LoadCapped {
+		t.Fatalf("ListAttemptsByRun load_capped = %+v, want [false, true]", attempts)
+	}
+
+	snaps, err := store.ListSnapshotAttemptsByRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("ListSnapshotAttemptsByRun: %v", err)
+	}
+	if len(snaps) != 2 {
+		t.Fatalf("ListSnapshotAttemptsByRun len = %d, want 2", len(snaps))
+	}
+	byURL := map[string]bool{}
+	for _, s := range snaps {
+		byURL[s.Domain] = s.LoadCapped
+	}
+	if byURL["https://example.com/normal"] || !byURL["https://example.com/capped"] {
+		t.Fatalf("snapshot load_capped map = %+v, want normal=false, capped=true", byURL)
 	}
 }
