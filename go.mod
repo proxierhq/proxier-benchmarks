@@ -1,4 +1,4 @@
-module github.com/proxierhq/open-scraping-benchmark
+module github.com/proxierhq/proxier-benchmarks
 
 go 1.26.8
 
