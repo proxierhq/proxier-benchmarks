@@ -667,4 +667,26 @@ func TestGitPublisherPreservesSameDayLinkedSnapshotAndEnforcesSeedRoster(t *test
 	if gotReadme := runGitCmd(t, bareRepo, "show", "main:README.md"); gotReadme != completeReadme {
 		t.Fatal("next-day run missing a seed site unexpectedly updated README.md")
 	}
+
+	// 3. README moves to a newer date (2026-12-16) and a new site is enabled on the incoming run's catalog:
+	// an incomplete retry for historical 2026-12-14 must still NOT overwrite the previously complete 2026-12-14.json.
+	newerComplete := makeCompleteSampleSnapshot(t, "2026-12-16")
+	if err := pub.PublishDailySnapshot(context.Background(), newerComplete); err != nil {
+		t.Fatalf("PublishDailySnapshot (2026-12-16 complete) error: %v", err)
+	}
+	headAfterNewer := strings.TrimSpace(runGitCmd(t, bareRepo, "rev-parse", "main"))
+
+	incompleteHistoricalRetry := makeCompleteSampleSnapshot(t, "2026-12-14")
+	incompleteHistoricalRetry.RunID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	incompleteHistoricalRetry.ExpectedContenders = []string{"invisible-playwright", "wreq", "chrome-cdp", "zero-pass-tool"}
+	incompleteHistoricalRetry.ExpectedDomains = []string{"site-a.example", "site-b.example", "site-c.example", "site-d.example", "newly-added-site.example"}
+	if err := pub.PublishDailySnapshot(context.Background(), incompleteHistoricalRetry); err != nil {
+		t.Fatalf("PublishDailySnapshot (incomplete historical retry after catalog expansion) error: %v", err)
+	}
+	if head := strings.TrimSpace(runGitCmd(t, bareRepo, "rev-parse", "main")); head != headAfterNewer {
+		t.Fatalf("incomplete historical retry pushed a commit (%s != %s)", head, headAfterNewer)
+	}
+	if gotJSON := runGitCmd(t, bareRepo, "show", "main:benchmarks/open-scraping/results/daily/2026-12-14.json"); gotJSON != completeJSON {
+		t.Fatal("incomplete historical retry overwrote previously complete 2026-12-14.json after catalog expansion")
+	}
 }

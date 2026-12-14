@@ -434,7 +434,7 @@ func readmeReferencesSnapshot(readmePath, snapshotRelPath, dateStr string) (bool
 	return strings.Contains(doc, "("+relLink+")") || strings.Contains(doc, "("+bareRel+")"), nil
 }
 
-func existingSnapshotIsComplete(snapshotPath string, expectedContenders, expectedDomains []string) (bool, error) {
+func existingSnapshotIsComplete(snapshotPath string) (bool, error) {
 	raw, err := os.ReadFile(snapshotPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -446,7 +446,8 @@ func existingSnapshotIsComplete(snapshotPath string, expectedContenders, expecte
 	if err := json.Unmarshal(raw, &existing); err != nil {
 		return false, nil
 	}
-	existing.ExpectedContenders = expectedContenders
-	existing.ExpectedDomains = expectedDomains
+	// Evaluate the stored snapshot's own structural completeness without imposing
+	// a later run's expanded catalog, so an incomplete retry cannot overwrite a
+	// previously complete historical snapshot after a new tool or site is enabled.
 	return IsCompleteOpenScrapingSnapshot(existing), nil
 }

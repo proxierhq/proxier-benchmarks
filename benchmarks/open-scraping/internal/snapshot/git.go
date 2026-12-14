@@ -166,7 +166,7 @@ func (p *GitPublisher) PublishDailySnapshot(ctx context.Context, snap DailySnaps
 		if err != nil {
 			return err
 		}
-		existingComplete, err := existingSnapshotIsComplete(existingPath, readmeSnap.ExpectedContenders, readmeSnap.ExpectedDomains)
+		existingComplete, err := existingSnapshotIsComplete(existingPath)
 		if err != nil {
 			return err
 		}
