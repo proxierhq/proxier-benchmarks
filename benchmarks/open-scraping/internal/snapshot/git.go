@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -90,7 +91,8 @@ func NewGitPublisher(cfg GitPublisherConfig) (*GitPublisher, error) {
 
 // PublishDailySnapshot clones the configured branch into a clean temporary working
 // copy, writes the daily snapshot and prunes snapshots strictly older than
-// retentionDays, commits with `[skip ci]`, and pushes back to origin.
+// retentionDays, updates the root README results block for complete runs,
+// commits with `[skip ci]`, and pushes back to origin.
 func (p *GitPublisher) PublishDailySnapshot(ctx context.Context, snap DailySnapshot) error {
 	if p == nil {
 		return errors.New("snapshot: git publisher is nil")
@@ -139,8 +141,57 @@ func (p *GitPublisher) PublishDailySnapshot(ctx context.Context, snap DailySnaps
 	}
 
 	snapDir := filepath.Join(repoDir, p.subdir)
+	snapshotRelPath := path.Join(filepath.ToSlash(p.subdir), dateStr+".json")
+	readmePath := filepath.Join(repoDir, OpenScrapingReadmeFile)
+
+	readmeSnap := snap
+	readmeSnap.Date = dateStr
+	if len(readmeSnap.ExpectedContenders) == 0 || len(readmeSnap.ExpectedDomains) == 0 {
+		seedContenders, seedDomains, err := loadOpenScrapingSeedExpectations(repoDir)
+		if err != nil {
+			return err
+		}
+		if len(readmeSnap.ExpectedContenders) == 0 {
+			readmeSnap.ExpectedContenders = seedContenders
+		}
+		if len(readmeSnap.ExpectedDomains) == 0 {
+			readmeSnap.ExpectedDomains = seedDomains
+		}
+	}
+
+	isComplete := IsCompleteOpenScrapingSnapshot(readmeSnap)
+	if !isComplete {
+		existingPath := filepath.Join(snapDir, dateStr+".json")
+		linkedByReadme, err := readmeReferencesSnapshot(readmePath, snapshotRelPath, dateStr)
+		if err != nil {
+			return err
+		}
+		existingComplete, err := existingSnapshotIsComplete(existingPath)
+		if err != nil {
+			return err
+		}
+		if linkedByReadme || existingComplete {
+			// Preserve an existing complete or README-linked same-day snapshot instead
+			// of overwriting it with an incomplete run.
+			return nil
+		}
+	}
+
 	if _, _, err := WriteAndPrune(snapDir, snapDate, snap, p.retentionDays); err != nil {
 		return err
+	}
+
+	readmeUpdated := false
+	if isComplete {
+		if _, err := os.Stat(readmePath); err == nil {
+			updated, err := UpdateOpenScrapingReadme(readmePath, readmeSnap, snapshotRelPath)
+			if err != nil {
+				return err
+			}
+			readmeUpdated = updated
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("snapshot: stat README %q: %w", readmePath, err)
+		}
 	}
 
 	if err := p.runGit(ctx, repoDir, extraEnv, "config", "user.name", p.botName); err != nil {
@@ -150,7 +201,11 @@ func (p *GitPublisher) PublishDailySnapshot(ctx context.Context, snap DailySnaps
 		return fmt.Errorf("snapshot: %w", err)
 	}
 
-	if err := p.runGit(ctx, repoDir, extraEnv, "add", "-A", "--", p.subdir); err != nil {
+	addArgs := []string{"add", "-A", "--", p.subdir}
+	if readmeUpdated {
+		addArgs = append(addArgs, OpenScrapingReadmeFile)
+	}
+	if err := p.runGit(ctx, repoDir, extraEnv, addArgs...); err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
 

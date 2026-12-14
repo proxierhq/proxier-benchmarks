@@ -618,6 +618,10 @@ func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
 	if err != nil {
 		return fmt.Errorf("runner snapshot: list contenders: %w", err)
 	}
+	targets, err := r.store.ListTargets(ctx, true)
+	if err != nil {
+		return fmt.Errorf("runner snapshot: list targets: %w", err)
+	}
 
 	persistedAttempts, err := r.store.ListAttemptsByRun(ctx, run.ID)
 	if err != nil {
@@ -662,12 +666,14 @@ func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
 		})
 	}
 
-	completedAt := r.now().UTC()
-	if run.CompletedAt != nil {
+	var completedAt time.Time
+	date := r.now().UTC().Format("2006-01-02")
+	if run.Status == "completed" && run.CompletedAt != nil {
 		completedAt = run.CompletedAt.UTC()
+		date = completedAt.Format("2006-01-02")
 	}
 
-	snap := buildDailySnapshot(run, completedAt, contenders, rollups, snapAtts)
+	snap := buildDailySnapshot(run, date, completedAt, contenders, targets, rollups, snapAtts)
 	if err := r.snapshotPublisher.PublishDailySnapshot(ctx, snap); err != nil {
 		return fmt.Errorf("runner snapshot: publish daily snapshot for %s: %w", run.ID, err)
 	}
@@ -1537,14 +1543,26 @@ func (r *Runner) invokeAttemptOnce(
 
 func buildDailySnapshot(
 	run *db.Run,
+	date string,
 	completedAt time.Time,
 	contenders []db.Contender,
+	targets []db.Target,
 	rollups []metrics.ContenderRollup,
 	attempts []snapshot.AttemptRecord,
 ) snapshot.DailySnapshot {
 	metaBySlug := make(map[string]db.Contender, len(contenders))
+	expectedContenders := make([]string, 0, len(contenders))
 	for _, c := range contenders {
 		metaBySlug[c.Slug] = c
+		if c.Enabled {
+			expectedContenders = append(expectedContenders, c.Slug)
+		}
+	}
+	expectedDomains := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if t.Enabled && strings.TrimSpace(t.Domain) != "" {
+			expectedDomains = append(expectedDomains, t.Domain)
+		}
 	}
 
 	summaries := make([]snapshot.ContenderSummary, 0, len(rollups))
@@ -1557,16 +1575,26 @@ func buildDailySnapshot(
 		})
 	}
 
+	var completedUTC time.Time
+	if !completedAt.IsZero() {
+		completedUTC = completedAt.UTC()
+		if strings.TrimSpace(date) == "" {
+			date = completedUTC.Format("2006-01-02")
+		}
+	}
+
 	return snapshot.DailySnapshot{
-		SchemaVersion:   snapshot.SchemaVersion,
-		RunID:           run.ID,
-		Date:            completedAt.UTC().Format("2006-01-02"),
-		RunnerLocation:  run.RunnerLocation,
-		JudgeMode:       run.JudgeMode,
-		CompletedAt:     completedAt.UTC(),
-		RankingCriteria: append([]string(nil), metrics.RankingCriteria...),
-		Contenders:      summaries,
-		Attempts:        attempts,
+		SchemaVersion:      snapshot.SchemaVersion,
+		RunID:              run.ID,
+		Date:               date,
+		RunnerLocation:     run.RunnerLocation,
+		JudgeMode:          run.JudgeMode,
+		CompletedAt:        completedUTC,
+		RankingCriteria:    append([]string(nil), metrics.RankingCriteria...),
+		Contenders:         summaries,
+		Attempts:           attempts,
+		ExpectedContenders: expectedContenders,
+		ExpectedDomains:    expectedDomains,
 	}.Normalize()
 }
 

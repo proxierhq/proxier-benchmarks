@@ -1,0 +1,1038 @@
+{
+  "schema_version": 1,
+  "methodology_version": "1.1",
+  "run_id": "11111111-2222-3333-4444-555555555555",
+  "date": "2026-12-14",
+  "runner_location": "UK (London)",
+  "judge_mode": "jev",
+  "completed_at": "2026-12-14T03:03:59Z",
+  "ranking_criteria": [
+    "success_rate_desc",
+    "latency_p50_ms_asc",
+    "memory_p50_mb_asc"
+  ],
+  "contenders": [
+    {
+      "contender_slug": "curl-cffi",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 4,
+      "blocked_count": 0,
+      "error_count": 0,
+      "success_rate": 100.0,
+      "latency_p50_ms": 1800.0,
+      "latency_p95_ms": 1800.0,
+      "memory_p50_mb": 25.0,
+      "memory_p95_mb": 25.0,
+      "display_name": "curl_cffi",
+      "kind": "http"
+    },
+    {
+      "contender_slug": "scrapy",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 4,
+      "blocked_count": 0,
+      "error_count": 0,
+      "success_rate": 100.0,
+      "latency_p50_ms": 2550.5,
+      "latency_p95_ms": 2550.5,
+      "memory_p50_mb": 90.4,
+      "memory_p95_mb": 90.4,
+      "display_name": "Scrapy",
+      "kind": "http"
+    },
+    {
+      "contender_slug": "wreq",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 4,
+      "blocked_count": 0,
+      "error_count": 0,
+      "success_rate": 100.0,
+      "latency_p50_ms": 3301.0,
+      "latency_p95_ms": 3301.0,
+      "memory_p50_mb": 155.8,
+      "memory_p95_mb": 155.8,
+      "display_name": "wreq",
+      "kind": "http"
+    },
+    {
+      "contender_slug": "playwright",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 4,
+      "blocked_count": 0,
+      "error_count": 0,
+      "success_rate": 100.0,
+      "latency_p50_ms": 4051.5,
+      "latency_p95_ms": 4051.5,
+      "memory_p50_mb": 221.2,
+      "memory_p95_mb": 221.2,
+      "display_name": "Playwright",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "patchright",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 3,
+      "blocked_count": 1,
+      "error_count": 0,
+      "success_rate": 75.0,
+      "latency_p50_ms": 4802.0,
+      "latency_p95_ms": 4802.0,
+      "memory_p50_mb": 286.6,
+      "memory_p95_mb": 286.6,
+      "display_name": "Patchright",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "camoufox",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 3,
+      "blocked_count": 1,
+      "error_count": 0,
+      "success_rate": 75.0,
+      "latency_p50_ms": 5552.5,
+      "latency_p95_ms": 5552.5,
+      "memory_p50_mb": 352.0,
+      "memory_p95_mb": 352.0,
+      "display_name": "Camoufox",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "scrapling",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 3,
+      "blocked_count": 1,
+      "error_count": 0,
+      "success_rate": 75.0,
+      "latency_p50_ms": 6303.0,
+      "latency_p95_ms": 6303.0,
+      "memory_p50_mb": 417.4,
+      "memory_p95_mb": 417.4,
+      "display_name": "Scrapling",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "crawlee-js",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 3,
+      "blocked_count": 1,
+      "error_count": 0,
+      "success_rate": 75.0,
+      "latency_p50_ms": 7053.5,
+      "latency_p95_ms": 7053.5,
+      "memory_p50_mb": 482.8,
+      "memory_p95_mb": 482.8,
+      "display_name": "Crawlee",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "botasaurus",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 2,
+      "blocked_count": 2,
+      "error_count": 0,
+      "success_rate": 50.0,
+      "latency_p50_ms": 7804.0,
+      "latency_p95_ms": 7804.0,
+      "memory_p50_mb": 548.2,
+      "memory_p95_mb": 548.2,
+      "display_name": "Botasaurus",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "crawl4ai",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 2,
+      "blocked_count": 2,
+      "error_count": 0,
+      "success_rate": 50.0,
+      "latency_p50_ms": 8554.5,
+      "latency_p95_ms": 8554.5,
+      "memory_p50_mb": 613.6,
+      "memory_p95_mb": 613.6,
+      "display_name": "Crawl4AI",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "shardbrowser",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 2,
+      "blocked_count": 2,
+      "error_count": 0,
+      "success_rate": 50.0,
+      "latency_p50_ms": 9305.0,
+      "latency_p95_ms": 9305.0,
+      "memory_p50_mb": 679.0,
+      "memory_p95_mb": 679.0,
+      "display_name": "ShardBrowser",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "clearcote",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 2,
+      "blocked_count": 2,
+      "error_count": 0,
+      "success_rate": 50.0,
+      "latency_p50_ms": 10055.5,
+      "latency_p95_ms": 10055.5,
+      "memory_p50_mb": 744.4,
+      "memory_p95_mb": 744.4,
+      "display_name": "Clearcote",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "invisible-playwright",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 1,
+      "blocked_count": 3,
+      "error_count": 0,
+      "success_rate": 25.0,
+      "latency_p50_ms": 10806.0,
+      "latency_p95_ms": 10806.0,
+      "memory_p50_mb": 809.8,
+      "memory_p95_mb": 809.8,
+      "display_name": "Invisible Playwright",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "lightpanda",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 1,
+      "blocked_count": 3,
+      "error_count": 0,
+      "success_rate": 25.0,
+      "latency_p50_ms": 11556.5,
+      "latency_p95_ms": 11556.5,
+      "memory_p50_mb": 875.2,
+      "memory_p95_mb": 875.2,
+      "display_name": "Lightpanda",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "obscura",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 1,
+      "blocked_count": 3,
+      "error_count": 0,
+      "success_rate": 25.0,
+      "latency_p50_ms": 12307.0,
+      "latency_p95_ms": 12307.0,
+      "memory_p50_mb": 940.6,
+      "memory_p95_mb": 940.6,
+      "display_name": "Obscura",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "chrome-cdp",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 1,
+      "blocked_count": 3,
+      "error_count": 0,
+      "success_rate": 25.0,
+      "latency_p50_ms": 13057.5,
+      "latency_p95_ms": 13057.5,
+      "memory_p50_mb": 1006.0,
+      "memory_p95_mb": 1006.0,
+      "display_name": "Chrome (Plain CDP Baseline)",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "firecrawl",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 0,
+      "blocked_count": 4,
+      "error_count": 0,
+      "success_rate": 0.0,
+      "latency_p50_ms": null,
+      "latency_p95_ms": null,
+      "memory_p50_mb": null,
+      "memory_p95_mb": null,
+      "display_name": "Firecrawl (Self-Hosted)",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "cloakbrowser",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 0,
+      "blocked_count": 4,
+      "error_count": 0,
+      "success_rate": 0.0,
+      "latency_p50_ms": null,
+      "latency_p95_ms": null,
+      "memory_p50_mb": null,
+      "memory_p95_mb": null,
+      "display_name": "CloakBrowser (0.6.5)",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "seleniumbase",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 0,
+      "blocked_count": 4,
+      "error_count": 0,
+      "success_rate": 0.0,
+      "latency_p50_ms": null,
+      "latency_p95_ms": null,
+      "memory_p50_mb": null,
+      "memory_p95_mb": null,
+      "display_name": "SeleniumBase (UC Mode)",
+      "kind": "browser"
+    },
+    {
+      "contender_slug": "zendriver",
+      "installed_version": "1.0.0",
+      "total_attempts": 4,
+      "pass_count": 0,
+      "blocked_count": 4,
+      "error_count": 0,
+      "success_rate": 0.0,
+      "latency_p50_ms": null,
+      "latency_p95_ms": null,
+      "memory_p50_mb": null,
+      "memory_p95_mb": null,
+      "display_name": "Zendriver",
+      "kind": "browser"
+    }
+  ],
+  "attempts": [
+    {
+      "contender_slug": "curl-cffi",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 1800,
+      "peak_memory_mb": 25.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "curl-cffi",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 1800,
+      "peak_memory_mb": 25.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "curl-cffi",
+      "domain": "example-travel.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 1800,
+      "peak_memory_mb": 25.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "curl-cffi",
+      "domain": "example-docs.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 1800,
+      "peak_memory_mb": 25.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "scrapy",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 2550,
+      "peak_memory_mb": 90.4,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "scrapy",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 2550,
+      "peak_memory_mb": 90.4,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "scrapy",
+      "domain": "example-travel.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 2550,
+      "peak_memory_mb": 90.4,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "scrapy",
+      "domain": "example-docs.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 2550,
+      "peak_memory_mb": 90.4,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "wreq",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 3301,
+      "peak_memory_mb": 155.8,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "wreq",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 3301,
+      "peak_memory_mb": 155.8,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "wreq",
+      "domain": "example-travel.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 3301,
+      "peak_memory_mb": 155.8,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "wreq",
+      "domain": "example-docs.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 3301,
+      "peak_memory_mb": 155.8,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "playwright",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 4051,
+      "peak_memory_mb": 221.2,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "playwright",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 4051,
+      "peak_memory_mb": 221.2,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "playwright",
+      "domain": "example-travel.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 4051,
+      "peak_memory_mb": 221.2,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "playwright",
+      "domain": "example-docs.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 4051,
+      "peak_memory_mb": 221.2,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "patchright",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 4802,
+      "peak_memory_mb": 286.6,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "patchright",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 4802,
+      "peak_memory_mb": 286.6,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "patchright",
+      "domain": "example-travel.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 4802,
+      "peak_memory_mb": 286.6,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "patchright",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "camoufox",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 5552,
+      "peak_memory_mb": 352.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "camoufox",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 5552,
+      "peak_memory_mb": 352.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "camoufox",
+      "domain": "example-travel.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 5552,
+      "peak_memory_mb": 352.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "camoufox",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "scrapling",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 6303,
+      "peak_memory_mb": 417.4,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "scrapling",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 6303,
+      "peak_memory_mb": 417.4,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "scrapling",
+      "domain": "example-travel.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 6303,
+      "peak_memory_mb": 417.4,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "scrapling",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "crawlee-js",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 7053,
+      "peak_memory_mb": 482.8,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "crawlee-js",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 7053,
+      "peak_memory_mb": 482.8,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "crawlee-js",
+      "domain": "example-travel.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 7053,
+      "peak_memory_mb": 482.8,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "crawlee-js",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "botasaurus",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 7804,
+      "peak_memory_mb": 548.2,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "botasaurus",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 7804,
+      "peak_memory_mb": 548.2,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "botasaurus",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "botasaurus",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "crawl4ai",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 8554,
+      "peak_memory_mb": 613.6,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "crawl4ai",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 8554,
+      "peak_memory_mb": 613.6,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "crawl4ai",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "crawl4ai",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "shardbrowser",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 9305,
+      "peak_memory_mb": 679.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "shardbrowser",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 9305,
+      "peak_memory_mb": 679.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "shardbrowser",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "shardbrowser",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "clearcote",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 10055,
+      "peak_memory_mb": 744.4,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "clearcote",
+      "domain": "example-news.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 10055,
+      "peak_memory_mb": 744.4,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "clearcote",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "clearcote",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "invisible-playwright",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 10806,
+      "peak_memory_mb": 809.8,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "invisible-playwright",
+      "domain": "example-news.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "invisible-playwright",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "invisible-playwright",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "lightpanda",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 11556,
+      "peak_memory_mb": 875.2,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "lightpanda",
+      "domain": "example-news.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "lightpanda",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "lightpanda",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "obscura",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 12307,
+      "peak_memory_mb": 940.6,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "obscura",
+      "domain": "example-news.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "obscura",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "obscura",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "chrome-cdp",
+      "domain": "example-retail.test",
+      "verdict": "pass",
+      "verdict_source": "tier2_jev",
+      "timing_ms": 13057,
+      "peak_memory_mb": 1006.0,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "chrome-cdp",
+      "domain": "example-news.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "chrome-cdp",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "chrome-cdp",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "firecrawl",
+      "domain": "example-retail.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "stack_cgroup"
+    },
+    {
+      "contender_slug": "firecrawl",
+      "domain": "example-news.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "stack_cgroup"
+    },
+    {
+      "contender_slug": "firecrawl",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "stack_cgroup"
+    },
+    {
+      "contender_slug": "firecrawl",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "stack_cgroup"
+    },
+    {
+      "contender_slug": "cloakbrowser",
+      "domain": "example-retail.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "cloakbrowser",
+      "domain": "example-news.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "cloakbrowser",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "cloakbrowser",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "seleniumbase",
+      "domain": "example-retail.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "seleniumbase",
+      "domain": "example-news.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "seleniumbase",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "seleniumbase",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "zendriver",
+      "domain": "example-retail.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "zendriver",
+      "domain": "example-news.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "zendriver",
+      "domain": "example-travel.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    },
+    {
+      "contender_slug": "zendriver",
+      "domain": "example-docs.test",
+      "verdict": "blocked",
+      "verdict_source": "tier1",
+      "timing_ms": 500,
+      "peak_memory_mb": null,
+      "memory_scope": "container_cgroup"
+    }
+  ]
+}

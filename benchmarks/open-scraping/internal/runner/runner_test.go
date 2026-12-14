@@ -3341,3 +3341,84 @@ func TestRunnerNormalizesAndRetriesChromeProxyErrorPage(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteSnapshotLeavesCompletedAtZeroForIncompleteRun(t *testing.T) {
+	store := newMemRunStore()
+	runID := "incomplete-daily-run-1"
+	store.runs[runID] = &db.Run{
+		ID:             runID,
+		RunType:        "daily",
+		Status:         "running",
+		RunnerLocation: "UK (London)",
+		JudgeMode:      "jev",
+		CompletedAt:    nil,
+	}
+	store.contenders = []db.Contender{
+		{Slug: "chrome-cdp", DisplayName: "Chrome (Plain CDP Baseline)", Kind: "browser", Enabled: true},
+	}
+	targetID := int64(1)
+	store.targets = []db.Target{
+		{ID: targetID, Domain: "example.com", URL: "https://example.com/", Enabled: true},
+	}
+	_, _, err := store.InsertAttemptIdempotent(context.Background(), db.Attempt{
+		RunID:         runID,
+		ContenderSlug: "chrome-cdp",
+		TargetID:      &targetID,
+		TargetURL:     "https://example.com/",
+		Verdict:       "pass",
+		VerdictSource: "tier1",
+		TimingMS:      1200,
+		MemoryScope:   "container_cgroup",
+	})
+	if err != nil {
+		t.Fatalf("InsertAttemptIdempotent: %v", err)
+	}
+
+	pub := &captureSnapshotPublisher{}
+	r, err := New(Options{
+		Store:             store,
+		AdapterClient:     adapter.NewClient(nil),
+		VerdictEngine:     verdict.NewEngine(nil),
+		SnapshotPublisher: pub,
+		Now:               func() time.Time { return time.Date(2026, 12, 14, 5, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	if err := r.ExecuteSnapshot(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteSnapshot: %v", err)
+	}
+	if len(pub.snaps) != 1 {
+		t.Fatalf("published snapshots = %d, want 1", len(pub.snaps))
+	}
+	got := pub.snaps[0]
+	if !got.CompletedAt.IsZero() {
+		t.Fatalf("expected zero CompletedAt for incomplete run, got %v", got.CompletedAt)
+	}
+	if got.Date != "2026-12-14" {
+		t.Fatalf("snapshot Date = %q, want 2026-12-14", got.Date)
+	}
+	if snapshot.IsCompleteOpenScrapingSnapshot(got) {
+		t.Fatal("expected IsCompleteOpenScrapingSnapshot to reject incomplete run snapshot")
+	}
+
+	// Even if status is marked completed with a timestamp, missing an enabled contender
+	// or enabled target must still fail IsCompleteOpenScrapingSnapshot via ExpectedContenders/ExpectedDomains.
+	completedAt := time.Date(2026, 12, 14, 5, 0, 0, 0, time.UTC)
+	store.runs[runID].Status = "completed"
+	store.runs[runID].CompletedAt = &completedAt
+	store.contenders = append(store.contenders, db.Contender{
+		Slug: "wreq", DisplayName: "wreq", Kind: "http", Enabled: true,
+	})
+	pub.snaps = nil
+	if err := r.ExecuteSnapshot(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteSnapshot (missing enabled contender): %v", err)
+	}
+	if len(pub.snaps) != 1 {
+		t.Fatalf("published snapshots = %d, want 1", len(pub.snaps))
+	}
+	if snapshot.IsCompleteOpenScrapingSnapshot(pub.snaps[0]) {
+		t.Fatal("expected IsCompleteOpenScrapingSnapshot to reject snapshot missing an enabled contender")
+	}
+}
