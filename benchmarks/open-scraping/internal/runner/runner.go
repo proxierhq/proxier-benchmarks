@@ -662,12 +662,14 @@ func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
 		})
 	}
 
-	completedAt := r.now().UTC()
-	if run.CompletedAt != nil {
+	var completedAt time.Time
+	date := r.now().UTC().Format("2006-01-02")
+	if run.Status == "completed" && run.CompletedAt != nil {
 		completedAt = run.CompletedAt.UTC()
+		date = completedAt.Format("2006-01-02")
 	}
 
-	snap := buildDailySnapshot(run, completedAt, contenders, rollups, snapAtts)
+	snap := buildDailySnapshot(run, date, completedAt, contenders, rollups, snapAtts)
 	if err := r.snapshotPublisher.PublishDailySnapshot(ctx, snap); err != nil {
 		return fmt.Errorf("runner snapshot: publish daily snapshot for %s: %w", run.ID, err)
 	}
@@ -1537,6 +1539,7 @@ func (r *Runner) invokeAttemptOnce(
 
 func buildDailySnapshot(
 	run *db.Run,
+	date string,
 	completedAt time.Time,
 	contenders []db.Contender,
 	rollups []metrics.ContenderRollup,
@@ -1557,13 +1560,21 @@ func buildDailySnapshot(
 		})
 	}
 
+	var completedUTC time.Time
+	if !completedAt.IsZero() {
+		completedUTC = completedAt.UTC()
+		if strings.TrimSpace(date) == "" {
+			date = completedUTC.Format("2006-01-02")
+		}
+	}
+
 	return snapshot.DailySnapshot{
 		SchemaVersion:   snapshot.SchemaVersion,
 		RunID:           run.ID,
-		Date:            completedAt.UTC().Format("2006-01-02"),
+		Date:            date,
 		RunnerLocation:  run.RunnerLocation,
 		JudgeMode:       run.JudgeMode,
-		CompletedAt:     completedAt.UTC(),
+		CompletedAt:     completedUTC,
 		RankingCriteria: append([]string(nil), metrics.RankingCriteria...),
 		Contenders:      summaries,
 		Attempts:        attempts,
