@@ -141,23 +141,57 @@ func (p *GitPublisher) PublishDailySnapshot(ctx context.Context, snap DailySnaps
 	}
 
 	snapDir := filepath.Join(repoDir, p.subdir)
+	snapshotRelPath := path.Join(filepath.ToSlash(p.subdir), dateStr+".json")
+	readmePath := filepath.Join(repoDir, OpenScrapingReadmeFile)
+
+	readmeSnap := snap
+	readmeSnap.Date = dateStr
+	if len(readmeSnap.ExpectedContenders) == 0 || len(readmeSnap.ExpectedDomains) == 0 {
+		seedContenders, seedDomains, err := loadOpenScrapingSeedExpectations(repoDir)
+		if err != nil {
+			return err
+		}
+		if len(readmeSnap.ExpectedContenders) == 0 {
+			readmeSnap.ExpectedContenders = seedContenders
+		}
+		if len(readmeSnap.ExpectedDomains) == 0 {
+			readmeSnap.ExpectedDomains = seedDomains
+		}
+	}
+
+	isComplete := IsCompleteOpenScrapingSnapshot(readmeSnap)
+	if !isComplete {
+		existingPath := filepath.Join(snapDir, dateStr+".json")
+		linkedByReadme, err := readmeReferencesSnapshot(readmePath, snapshotRelPath, dateStr)
+		if err != nil {
+			return err
+		}
+		existingComplete, err := existingSnapshotIsComplete(existingPath, readmeSnap.ExpectedContenders, readmeSnap.ExpectedDomains)
+		if err != nil {
+			return err
+		}
+		if linkedByReadme || existingComplete {
+			// Preserve an existing complete or README-linked same-day snapshot instead
+			// of overwriting it with an incomplete run.
+			return nil
+		}
+	}
+
 	if _, _, err := WriteAndPrune(snapDir, snapDate, snap, p.retentionDays); err != nil {
 		return err
 	}
 
 	readmeUpdated := false
-	readmePath := filepath.Join(repoDir, OpenScrapingReadmeFile)
-	if _, err := os.Stat(readmePath); err == nil {
-		readmeSnap := snap
-		readmeSnap.Date = dateStr
-		snapshotRelPath := path.Join(filepath.ToSlash(p.subdir), dateStr+".json")
-		updated, err := UpdateOpenScrapingReadme(readmePath, readmeSnap, snapshotRelPath)
-		if err != nil {
-			return err
+	if isComplete {
+		if _, err := os.Stat(readmePath); err == nil {
+			updated, err := UpdateOpenScrapingReadme(readmePath, readmeSnap, snapshotRelPath)
+			if err != nil {
+				return err
+			}
+			readmeUpdated = updated
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("snapshot: stat README %q: %w", readmePath, err)
 		}
-		readmeUpdated = updated
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("snapshot: stat README %q: %w", readmePath, err)
 	}
 
 	if err := p.runGit(ctx, repoDir, extraEnv, "config", "user.name", p.botName); err != nil {

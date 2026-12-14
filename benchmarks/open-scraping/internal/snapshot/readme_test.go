@@ -183,17 +183,20 @@ func TestRenderOpenScrapingResultsMarkdown(t *testing.T) {
 	}
 }
 
-func TestRenderOpenScrapingResultsMarkdownRealCommittedSnapshot(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "results", "daily", "2026-12-14.json"))
+func TestRenderOpenScrapingResultsMarkdownAll20ToolsFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "open_scraping_20_tools.json"))
 	if err != nil {
-		t.Fatalf("read committed 2026-12-14.json: %v", err)
+		t.Fatalf("read testdata fixture: %v", err)
 	}
 	var snap DailySnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
-		t.Fatalf("unmarshal 2026-12-14.json: %v", err)
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if len(snap.Contenders) != 20 {
+		t.Fatalf("fixture contenders = %d, want 20", len(snap.Contenders))
 	}
 	if !IsCompleteOpenScrapingSnapshot(snap) {
-		t.Fatal("expected committed 2026-12-14.json to be treated as complete")
+		t.Fatal("expected 20-tool fixture to be treated as complete")
 	}
 
 	got, err := RenderOpenScrapingResultsMarkdown(snap, "benchmarks/open-scraping/results/daily/2026-12-14.json")
@@ -201,14 +204,20 @@ func TestRenderOpenScrapingResultsMarkdownRealCommittedSnapshot(t *testing.T) {
 		t.Fatalf("RenderOpenScrapingResultsMarkdown: %v", err)
 	}
 
-	if !strings.HasPrefix(got, "Run of 2026-12-14 · methodology v1.1 · 150 sites\n\n") {
+	if !strings.HasPrefix(got, "Run of 2026-12-14 · methodology v1.1 · 4 sites\n\n") {
 		t.Errorf("unexpected header line:\n%s", got)
 	}
-	if !strings.Contains(got, "| 6 | Chrome (control) | 72.0% (108/150) | 13.6 | 608 |") {
-		t.Errorf("missing or misformatted Chrome control row:\n%s", got)
+	if !strings.Contains(got, "| Chrome (control) |") {
+		t.Errorf("missing Chrome (control) row:\n%s", got)
 	}
-	if !strings.Contains(got, "| 20 | Scrapy | 36.0% (54/150) | 2.2 | 113 |") {
-		t.Errorf("missing 20th contender row:\n%s", got)
+	if strings.Contains(got, "Chrome (Plain CDP Baseline)") {
+		t.Errorf("control row should use Chrome (control) label:\n%s", got)
+	}
+	if !strings.Contains(got, "| 1 | curl_cffi | 100.0% (4/4) | 1.8 | 25 |") {
+		t.Errorf("missing rank 1 row:\n%s", got)
+	}
+	if !strings.Contains(got, "| 20 | Zendriver | 0.0% (0/4) | — | — |") {
+		t.Errorf("missing 20th contender row with nil latency/memory:\n%s", got)
 	}
 	if !strings.HasSuffix(got, "[Leaderboard](https://proxier.com/benchmarks/open-scraping) · [Raw JSON (2026-12-14)](./benchmarks/open-scraping/results/daily/2026-12-14.json)") {
 		t.Errorf("unexpected footer links:\n%s", got)
@@ -327,6 +336,18 @@ func TestUpdateOpenScrapingReadmeLeavesIncompleteRunUnchanged(t *testing.T) {
 			name: "duplicate domain hiding missing site",
 			mutate: func(s *DailySnapshot) {
 				s.Attempts[len(s.Attempts)-1].Domain = s.Attempts[len(s.Attempts)-2].Domain
+			},
+		},
+		{
+			name: "missing an expected contender from roster",
+			mutate: func(s *DailySnapshot) {
+				s.ExpectedContenders = []string{"invisible-playwright", "wreq", "chrome-cdp", "zero-pass-tool", "missing-tool"}
+			},
+		},
+		{
+			name: "missing an expected domain from site set",
+			mutate: func(s *DailySnapshot) {
+				s.ExpectedDomains = []string{"site-a.example", "site-b.example", "site-c.example", "site-d.example", "site-e.example"}
 			},
 		},
 	}
@@ -506,5 +527,144 @@ func TestGitPublisherUpdatesReadmeInSameCommitAndSkipsIncompleteRun(t *testing.T
 	}
 	if got := runGitCmd(t, bareRepo, "show", "main:README.md"); got != readmeAfterComplete {
 		t.Fatalf("README changed on zero completed_at run:\n--- got ---\n%s\n--- want ---\n%s", got, readmeAfterComplete)
+	}
+}
+
+func TestGitPublisherPreservesSameDayLinkedSnapshotAndEnforcesSeedRoster(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	tmp := t.TempDir()
+	bareRepo := filepath.Join(tmp, "origin.git")
+	seedWork := filepath.Join(tmp, "seed")
+
+	runGitCmd(t, tmp, "init", "--bare", "--initial-branch=main", bareRepo)
+	runGitCmd(t, tmp, "clone", bareRepo, seedWork)
+	runGitCmd(t, seedWork, "config", "user.name", "Test Seed")
+	runGitCmd(t, seedWork, "config", "user.email", "seed@example.com")
+
+	initialReadme := "# Proxier Benchmarks\n\n" + OpenScrapingResultsStartMarker + "\nplaceholder\n" + OpenScrapingResultsEndMarker + "\n"
+	if err := os.WriteFile(filepath.Join(seedWork, "README.md"), []byte(initialReadme), 0o644); err != nil {
+		t.Fatalf("write seed README: %v", err)
+	}
+	seedsDir := filepath.Join(seedWork, "benchmarks", "open-scraping", "seeds")
+	if err := os.MkdirAll(seedsDir, 0o755); err != nil {
+		t.Fatalf("mkdir seeds dir: %v", err)
+	}
+	seedContenders := `[
+  {"slug":"invisible-playwright","enabled":true},
+  {"slug":"wreq","enabled":true},
+  {"slug":"chrome-cdp","enabled":true},
+  {"slug":"zero-pass-tool","enabled":true},
+  {"slug":"disabled-tool","enabled":false}
+]`
+	seedTargets := `[
+  {"domain":"site-a.example","enabled":true},
+  {"domain":"site-b.example","enabled":true},
+  {"domain":"site-c.example","enabled":true},
+  {"domain":"site-d.example","enabled":true},
+  {"domain":"disabled.example","enabled":false}
+]`
+	if err := os.WriteFile(filepath.Join(seedsDir, "contenders.json"), []byte(seedContenders), 0o644); err != nil {
+		t.Fatalf("write seed contenders: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(seedsDir, "targets.json"), []byte(seedTargets), 0o644); err != nil {
+		t.Fatalf("write seed targets: %v", err)
+	}
+	runGitCmd(t, seedWork, "add", ".")
+	runGitCmd(t, seedWork, "commit", "-m", "chore: seed repo with roster and targets")
+	runGitCmd(t, seedWork, "push", "origin", "HEAD:main")
+
+	pub, err := NewGitPublisher(GitPublisherConfig{
+		RepoURL:       bareRepo,
+		Branch:        "main",
+		BotName:       "proxier-benchmark-bot",
+		BotEmail:      "bot@proxier.com",
+		RetentionDays: 30,
+		TempRoot:      tmp,
+	})
+	if err != nil {
+		t.Fatalf("NewGitPublisher error: %v", err)
+	}
+
+	// Publish complete 2026-12-14 run covering all 4 enabled seed contenders x 4 enabled seed targets.
+	completeSnap := makeCompleteSampleSnapshot(t, "2026-12-14")
+	if err := pub.PublishDailySnapshot(context.Background(), completeSnap); err != nil {
+		t.Fatalf("PublishDailySnapshot (complete) error: %v", err)
+	}
+	completeHead := strings.TrimSpace(runGitCmd(t, bareRepo, "rev-parse", "main"))
+	completeJSON := runGitCmd(t, bareRepo, "show", "main:benchmarks/open-scraping/results/daily/2026-12-14.json")
+	completeReadme := runGitCmd(t, bareRepo, "show", "main:README.md")
+
+	// 1. Same-day incomplete run (missing an entire tool): must NOT overwrite the linked 2026-12-14.json or README.md.
+	missingToolSameDay := makeCompleteSampleSnapshot(t, "2026-12-14")
+	missingToolSameDay.RunID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	var keptContenders []ContenderSummary
+	for _, c := range missingToolSameDay.Contenders {
+		if c.ContenderSlug != "wreq" {
+			keptContenders = append(keptContenders, c)
+		}
+	}
+	var keptAttempts []AttemptRecord
+	for _, a := range missingToolSameDay.Attempts {
+		if a.ContenderSlug != "wreq" {
+			keptAttempts = append(keptAttempts, a)
+		}
+	}
+	missingToolSameDay.Contenders = keptContenders
+	missingToolSameDay.Attempts = keptAttempts
+
+	if err := pub.PublishDailySnapshot(context.Background(), missingToolSameDay); err != nil {
+		t.Fatalf("PublishDailySnapshot (same-day missing tool) error: %v", err)
+	}
+	if head := strings.TrimSpace(runGitCmd(t, bareRepo, "rev-parse", "main")); head != completeHead {
+		t.Fatalf("same-day incomplete run pushed a new commit (%s != %s)", head, completeHead)
+	}
+	if gotJSON := runGitCmd(t, bareRepo, "show", "main:benchmarks/open-scraping/results/daily/2026-12-14.json"); gotJSON != completeJSON {
+		t.Fatal("same-day incomplete run overwrote README-linked 2026-12-14.json")
+	}
+	if gotReadme := runGitCmd(t, bareRepo, "show", "main:README.md"); gotReadme != completeReadme {
+		t.Fatal("same-day incomplete run altered README.md")
+	}
+
+	// 2. Next-day run missing an entire site (3 of 4 seed targets, all rollups adjusted consistently):
+	// seed targets guard must reject it as incomplete and leave README.md unchanged.
+	missingSiteNextDay := makeCompleteSampleSnapshot(t, "2026-12-15")
+	var threeSiteAttempts []AttemptRecord
+	for _, a := range missingSiteNextDay.Attempts {
+		if a.Domain != "site-d.example" {
+			threeSiteAttempts = append(threeSiteAttempts, a)
+		}
+	}
+	missingSiteNextDay.Attempts = threeSiteAttempts
+	for i := range missingSiteNextDay.Contenders {
+		c := &missingSiteNextDay.Contenders[i]
+		p, b, e := 0, 0, 0
+		for _, a := range threeSiteAttempts {
+			if a.ContenderSlug != c.ContenderSlug {
+				continue
+			}
+			switch a.Verdict {
+			case "pass":
+				p++
+			case "blocked":
+				b++
+			default:
+				e++
+			}
+		}
+		c.TotalAttempts = p + b + e
+		c.PassCount = p
+		c.BlockedCount = b
+		c.ErrorCount = e
+		c.SuccessRate = (float64(p) / float64(c.TotalAttempts)) * 100.0
+	}
+
+	if err := pub.PublishDailySnapshot(context.Background(), missingSiteNextDay); err != nil {
+		t.Fatalf("PublishDailySnapshot (next-day missing site) error: %v", err)
+	}
+	if gotReadme := runGitCmd(t, bareRepo, "show", "main:README.md"); gotReadme != completeReadme {
+		t.Fatal("next-day run missing a seed site unexpectedly updated README.md")
 	}
 }

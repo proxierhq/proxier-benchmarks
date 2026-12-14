@@ -3402,4 +3402,23 @@ func TestExecuteSnapshotLeavesCompletedAtZeroForIncompleteRun(t *testing.T) {
 	if snapshot.IsCompleteOpenScrapingSnapshot(got) {
 		t.Fatal("expected IsCompleteOpenScrapingSnapshot to reject incomplete run snapshot")
 	}
+
+	// Even if status is marked completed with a timestamp, missing an enabled contender
+	// or enabled target must still fail IsCompleteOpenScrapingSnapshot via ExpectedContenders/ExpectedDomains.
+	completedAt := time.Date(2026, 12, 14, 5, 0, 0, 0, time.UTC)
+	store.runs[runID].Status = "completed"
+	store.runs[runID].CompletedAt = &completedAt
+	store.contenders = append(store.contenders, db.Contender{
+		Slug: "wreq", DisplayName: "wreq", Kind: "http", Enabled: true,
+	})
+	pub.snaps = nil
+	if err := r.ExecuteSnapshot(context.Background(), runID); err != nil {
+		t.Fatalf("ExecuteSnapshot (missing enabled contender): %v", err)
+	}
+	if len(pub.snaps) != 1 {
+		t.Fatalf("published snapshots = %d, want 1", len(pub.snaps))
+	}
+	if snapshot.IsCompleteOpenScrapingSnapshot(pub.snaps[0]) {
+		t.Fatal("expected IsCompleteOpenScrapingSnapshot to reject snapshot missing an enabled contender")
+	}
 }

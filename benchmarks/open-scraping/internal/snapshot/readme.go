@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -29,6 +30,9 @@ const (
 
 	// OpenScrapingControlLabel is the Tool column label for the stock Chrome control.
 	OpenScrapingControlLabel = "Chrome (control)"
+
+	openScrapingSeedsContendersPath = "benchmarks/open-scraping/seeds/contenders.json"
+	openScrapingSeedsTargetsPath    = "benchmarks/open-scraping/seeds/targets.json"
 )
 
 // IsCompleteOpenScrapingSnapshot reports whether snap represents a complete
@@ -145,6 +149,44 @@ func IsCompleteOpenScrapingSnapshot(snap DailySnapshot) bool {
 	for slug, want := range expected {
 		if observed[slug] != want {
 			return false
+		}
+	}
+
+	if len(snap.ExpectedContenders) > 0 {
+		wantContenders := make(map[string]struct{}, len(snap.ExpectedContenders))
+		for _, rawSlug := range snap.ExpectedContenders {
+			slug := strings.TrimSpace(rawSlug)
+			if slug == "" {
+				return false
+			}
+			wantContenders[slug] = struct{}{}
+		}
+		if len(wantContenders) == 0 {
+			return false
+		}
+		for slug := range wantContenders {
+			if _, ok := expected[slug]; !ok {
+				return false
+			}
+		}
+	}
+
+	if len(snap.ExpectedDomains) > 0 {
+		wantDomains := make(map[string]struct{}, len(snap.ExpectedDomains))
+		for _, rawDomain := range snap.ExpectedDomains {
+			domain := strings.TrimSpace(rawDomain)
+			if domain == "" {
+				return false
+			}
+			wantDomains[domain] = struct{}{}
+		}
+		if len(wantDomains) == 0 {
+			return false
+		}
+		for domain := range wantDomains {
+			if _, ok := domains[domain]; !ok {
+				return false
+			}
 		}
 	}
 
@@ -325,4 +367,86 @@ func formatOpenScrapingSnapshotLink(snapshotRelPath, dateStr string) (string, er
 		return "", fmt.Errorf("snapshot: invalid relative snapshot path %q", snapshotRelPath)
 	}
 	return "./" + strings.TrimPrefix(cleaned, "./"), nil
+}
+
+func loadOpenScrapingSeedExpectations(repoDir string) ([]string, []string, error) {
+	var contenders []string
+	contendersPath := filepath.Join(repoDir, filepath.FromSlash(openScrapingSeedsContendersPath))
+	if raw, err := os.ReadFile(contendersPath); err == nil {
+		var rows []struct {
+			Slug    string `json:"slug"`
+			Enabled *bool  `json:"enabled"`
+		}
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return nil, nil, fmt.Errorf("snapshot: parse seed contenders %q: %w", contendersPath, err)
+		}
+		for _, row := range rows {
+			if row.Enabled != nil && !*row.Enabled {
+				continue
+			}
+			if slug := strings.TrimSpace(row.Slug); slug != "" {
+				contenders = append(contenders, slug)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("snapshot: read seed contenders %q: %w", contendersPath, err)
+	}
+
+	var domains []string
+	targetsPath := filepath.Join(repoDir, filepath.FromSlash(openScrapingSeedsTargetsPath))
+	if raw, err := os.ReadFile(targetsPath); err == nil {
+		var rows []struct {
+			Domain  string `json:"domain"`
+			Enabled *bool  `json:"enabled"`
+		}
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return nil, nil, fmt.Errorf("snapshot: parse seed targets %q: %w", targetsPath, err)
+		}
+		for _, row := range rows {
+			if row.Enabled != nil && !*row.Enabled {
+				continue
+			}
+			if domain := strings.TrimSpace(row.Domain); domain != "" {
+				domains = append(domains, domain)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("snapshot: read seed targets %q: %w", targetsPath, err)
+	}
+
+	return contenders, domains, nil
+}
+
+func readmeReferencesSnapshot(readmePath, snapshotRelPath, dateStr string) (bool, error) {
+	raw, err := os.ReadFile(readmePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("snapshot: read README %q: %w", readmePath, err)
+	}
+	relLink, err := formatOpenScrapingSnapshotLink(snapshotRelPath, dateStr)
+	if err != nil {
+		return false, err
+	}
+	doc := string(raw)
+	bareRel := strings.TrimPrefix(relLink, "./")
+	return strings.Contains(doc, "("+relLink+")") || strings.Contains(doc, "("+bareRel+")"), nil
+}
+
+func existingSnapshotIsComplete(snapshotPath string, expectedContenders, expectedDomains []string) (bool, error) {
+	raw, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("snapshot: read existing snapshot %q: %w", snapshotPath, err)
+	}
+	var existing DailySnapshot
+	if err := json.Unmarshal(raw, &existing); err != nil {
+		return false, nil
+	}
+	existing.ExpectedContenders = expectedContenders
+	existing.ExpectedDomains = expectedDomains
+	return IsCompleteOpenScrapingSnapshot(existing), nil
 }

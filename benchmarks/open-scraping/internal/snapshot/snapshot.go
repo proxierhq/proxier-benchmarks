@@ -67,6 +67,12 @@ type DailySnapshot struct {
 	RankingCriteria []string           `json:"ranking_criteria"`
 	Contenders      []ContenderSummary `json:"contenders"`
 	Attempts        []AttemptRecord    `json:"attempts"`
+
+	// ExpectedContenders and ExpectedDomains are optional runtime-only expectations
+	// (never serialized into daily JSON snapshots) used to verify full roster and
+	// site coverage before updating the root README results table.
+	ExpectedContenders []string `json:"-"`
+	ExpectedDomains    []string `json:"-"`
 }
 
 // Normalize fills defaults (schema_version, ranking_criteria, UTC date/time,
@@ -106,6 +112,12 @@ func (s DailySnapshot) Normalize() DailySnapshot {
 		copied := make([]AttemptRecord, len(out.Attempts))
 		copy(copied, out.Attempts)
 		out.Attempts = copied
+	}
+	if len(out.ExpectedContenders) > 0 {
+		out.ExpectedContenders = append([]string(nil), out.ExpectedContenders...)
+	}
+	if len(out.ExpectedDomains) > 0 {
+		out.ExpectedDomains = append([]string(nil), out.ExpectedDomains...)
 	}
 	return out
 }
