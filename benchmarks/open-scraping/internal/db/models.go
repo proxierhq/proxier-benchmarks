@@ -379,6 +379,7 @@ type PublicDomainsCatalog struct {
 type MatrixCell struct {
 	AttemptID       int64    `json:"attempt_id"`
 	Domain          string   `json:"domain"`
+	TargetURL       string   `json:"target_url,omitempty"`
 	ContenderSlug   string   `json:"contender_slug"`
 	Verdict         string   `json:"verdict"`
 	VerdictSource   string   `json:"verdict_source"`

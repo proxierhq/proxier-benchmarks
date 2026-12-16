@@ -68,7 +68,7 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 			{
 				ContenderSlug: "playwright",
 				Domain:        "example.com",
-				URL:           "https://user:secret@example.com/store/item/123?color=blue",
+				URL:           "https://user:secret@example.com/store/item/123?color=blue&api_key=sk_live_123&token=abc#frag",
 				Verdict:       "pass",
 				VerdictReason: "tier1_ok",
 				VerdictSource: "tier2_jev",
@@ -108,7 +108,7 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 		t.Fatalf("read written snapshot: %v", err)
 	}
 	body := string(raw)
-	for _, forbidden := range []string{"visible_text_sample", "<html", "proxy_url", "error_message", "user:secret@"} {
+	for _, forbidden := range []string{"visible_text_sample", "<html", "proxy_url", "error_message", "user:secret@", "sk_live_123", "token=abc", "#frag"} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("snapshot JSON unexpectedly contains forbidden field/token %q", forbidden)
 		}

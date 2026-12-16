@@ -214,6 +214,7 @@ func (s *server) handleMatrix(w http.ResponseWriter, r *http.Request) {
 				cells := make([]db.MatrixCell, len(matrix.Cells))
 				copy(cells, matrix.Cells)
 				for i := range cells {
+					cells[i].TargetURL = db.SanitizePublicTargetURL(cells[i].TargetURL)
 					if cells[i].ScreenshotURL == nil && cells[i].ScreenshotID != nil {
 						cells[i].ScreenshotURL = db.ScreenshotPath(cells[i].ScreenshotID)
 					}

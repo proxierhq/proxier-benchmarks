@@ -161,6 +161,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 		SELECT
 			latest.id,
 			latest.domain,
+			latest.target_url,
 			latest.contender_slug,
 			latest.verdict,
 			latest.verdict_source,
@@ -189,6 +190,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 			SELECT DISTINCT ON (t.domain, a.contender_slug)
 				a.id,
 				t.domain,
+				COALESCE(NULLIF(a.target_url, ''), t.url, '') AS target_url,
 				a.contender_slug,
 				a.verdict,
 				a.verdict_source,
@@ -227,6 +229,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 		if err := cellRows.Scan(
 			&cell.AttemptID,
 			&cell.Domain,
+			&cell.TargetURL,
 			&cell.ContenderSlug,
 			&cell.Verdict,
 			&cell.VerdictSource,
@@ -254,6 +257,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 		); err != nil {
 			return nil, fmt.Errorf("scan latest daily matrix cell: %w", err)
 		}
+		cell.TargetURL = SanitizePublicTargetURL(cell.TargetURL)
 		cell.ScreenshotURL = ScreenshotPath(cell.ScreenshotID)
 		cells = append(cells, cell)
 		samples = append(samples, metrics.AttemptSample{

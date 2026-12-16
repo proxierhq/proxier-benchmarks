@@ -1037,7 +1037,7 @@ func (s *Store) ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]
 	rows, err := s.pool.Query(ctx, `
 		SELECT
 			a.contender_slug,
-			COALESCE(t.domain, a.target_url),
+			COALESCE(t.domain, ''),
 			COALESCE(NULLIF(a.target_url, ''), t.url, ''),
 			a.verdict,
 			COALESCE(a.verdict_reason, ''),
@@ -1062,11 +1062,14 @@ func (s *Store) ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]
 
 	out := make([]SnapshotAttempt, 0)
 	for rows.Next() {
-		var item SnapshotAttempt
+		var (
+			item   SnapshotAttempt
+			rawURL string
+		)
 		if err := rows.Scan(
 			&item.ContenderSlug,
 			&item.Domain,
-			&item.URL,
+			&rawURL,
 			&item.Verdict,
 			&item.VerdictReason,
 			&item.VerdictSource,
@@ -1080,6 +1083,10 @@ func (s *Store) ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]
 			&item.LoadCapped,
 		); err != nil {
 			return nil, fmt.Errorf("scan snapshot attempt: %w", err)
+		}
+		item.URL = SanitizePublicTargetURL(rawURL)
+		if strings.TrimSpace(item.Domain) == "" {
+			item.Domain = extractPublicHostname(rawURL)
 		}
 		out = append(out, item)
 	}

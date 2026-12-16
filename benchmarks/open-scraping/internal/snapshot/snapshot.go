@@ -4,13 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/proxierhq/proxier-benchmarks/benchmarks/open-scraping/internal/db"
 	"github.com/proxierhq/proxier-benchmarks/benchmarks/open-scraping/internal/metrics"
 )
 
@@ -114,7 +114,7 @@ func (s DailySnapshot) Normalize() DailySnapshot {
 		copied := make([]AttemptRecord, len(out.Attempts))
 		copy(copied, out.Attempts)
 		for i := range copied {
-			copied[i].URL = sanitizeSnapshotURL(copied[i].URL)
+			copied[i].URL = db.SanitizePublicTargetURL(copied[i].URL)
 		}
 		out.Attempts = copied
 	}
@@ -210,23 +210,6 @@ func parseSnapshotFilenameDate(name string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return t.UTC(), true
-}
-
-func sanitizeSnapshotURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if (scheme != "http" && scheme != "https") || u.Host == "" {
-		return ""
-	}
-	u.User = nil
-	return u.String()
 }
 
 func writeFileAtomic(dir, targetPath string, data []byte) error {
