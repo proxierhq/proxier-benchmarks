@@ -184,6 +184,21 @@ func TestEmbeddedMigrationsBenchSchemaOnly(t *testing.T) {
 		}
 	}
 
+	raw0016, err := fs.ReadFile(migrations.FS, "0016_retire_coles_com_au.sql")
+	if err != nil {
+		t.Fatalf("read 0016_retire_coles_com_au.sql: %v", err)
+	}
+	sql0016 := string(raw0016)
+	for _, tok := range []string{
+		"UPDATE bench.targets",
+		"enabled = FALSE",
+		"'coles.com.au'",
+	} {
+		if !strings.Contains(sql0016, tok) {
+			t.Errorf("0016_retire_coles_com_au.sql missing expected token %q", tok)
+		}
+	}
+
 	for _, name := range files {
 		content, readErr := fs.ReadFile(migrations.FS, name)
 		if readErr != nil {
