@@ -257,6 +257,7 @@ type PublicAttempt struct {
 type SnapshotAttempt struct {
 	ContenderSlug   string   `json:"contender_slug"`
 	Domain          string   `json:"domain"`
+	URL             string   `json:"url,omitempty"`
 	Verdict         string   `json:"verdict"`
 	VerdictReason   string   `json:"verdict_reason,omitempty"`
 	VerdictSource   string   `json:"verdict_source"`

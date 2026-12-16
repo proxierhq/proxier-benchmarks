@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -42,6 +43,7 @@ type ContenderSummary struct {
 type AttemptRecord struct {
 	ContenderSlug   string   `json:"contender_slug"`
 	Domain          string   `json:"domain"`
+	URL             string   `json:"url,omitempty"`
 	Verdict         string   `json:"verdict"`
 	VerdictReason   string   `json:"verdict_reason,omitempty"`
 	VerdictSource   string   `json:"verdict_source"`
@@ -111,6 +113,9 @@ func (s DailySnapshot) Normalize() DailySnapshot {
 	} else {
 		copied := make([]AttemptRecord, len(out.Attempts))
 		copy(copied, out.Attempts)
+		for i := range copied {
+			copied[i].URL = sanitizeSnapshotURL(copied[i].URL)
+		}
 		out.Attempts = copied
 	}
 	if len(out.ExpectedContenders) > 0 {
@@ -205,6 +210,23 @@ func parseSnapshotFilenameDate(name string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return t.UTC(), true
+}
+
+func sanitizeSnapshotURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return ""
+	}
+	u.User = nil
+	return u.String()
 }
 
 func writeFileAtomic(dir, targetPath string, data []byte) error {

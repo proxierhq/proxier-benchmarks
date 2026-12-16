@@ -1038,6 +1038,7 @@ func (s *Store) ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]
 		SELECT
 			a.contender_slug,
 			COALESCE(t.domain, a.target_url),
+			COALESCE(NULLIF(a.target_url, ''), t.url, ''),
 			a.verdict,
 			COALESCE(a.verdict_reason, ''),
 			a.verdict_source,
@@ -1065,6 +1066,7 @@ func (s *Store) ListSnapshotAttemptsByRun(ctx context.Context, runID string) ([]
 		if err := rows.Scan(
 			&item.ContenderSlug,
 			&item.Domain,
+			&item.URL,
 			&item.Verdict,
 			&item.VerdictReason,
 			&item.VerdictSource,

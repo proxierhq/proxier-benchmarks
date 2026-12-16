@@ -68,6 +68,7 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 			{
 				ContenderSlug: "playwright",
 				Domain:        "example.com",
+				URL:           "https://user:secret@example.com/store/item/123?color=blue",
 				Verdict:       "pass",
 				VerdictReason: "tier1_ok",
 				VerdictSource: "tier2_jev",
@@ -107,7 +108,7 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 		t.Fatalf("read written snapshot: %v", err)
 	}
 	body := string(raw)
-	for _, forbidden := range []string{"visible_text_sample", "<html", "proxy_url", "error_message"} {
+	for _, forbidden := range []string{"visible_text_sample", "<html", "proxy_url", "error_message", "user:secret@"} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("snapshot JSON unexpectedly contains forbidden field/token %q", forbidden)
 		}
@@ -134,6 +135,9 @@ func TestWriteAndPruneCompactJSONAndRetention(t *testing.T) {
 	}
 	if len(decoded.Attempts) != 1 || decoded.Attempts[0].JudgeModel == nil || *decoded.Attempts[0].JudgeModel != "jev-1.14.0" || !decoded.Attempts[0].LoadCapped {
 		t.Errorf("unexpected attempts: %+v", decoded.Attempts)
+	}
+	if wantURL := "https://example.com/store/item/123?color=blue"; decoded.Attempts[0].URL != wantURL {
+		t.Errorf("attempt url = %q, want %q", decoded.Attempts[0].URL, wantURL)
 	}
 }
 

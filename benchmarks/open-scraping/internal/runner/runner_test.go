@@ -171,6 +171,7 @@ func (m *memRunStore) ListSnapshotAttemptsByRun(_ context.Context, runID string)
 		out = append(out, db.SnapshotAttempt{
 			ContenderSlug: a.ContenderSlug,
 			Domain:        dom,
+			URL:           a.TargetURL,
 			Verdict:       a.Verdict,
 			VerdictReason: a.VerdictReason,
 			VerdictSource: a.VerdictSource,
@@ -579,6 +580,11 @@ func TestRunnerDailyRunConcurrencyFreshSessionsWebPAndSnapshotJob(t *testing.T) 
 	}
 	if len(snapPub.snaps[0].Attempts) != 6 {
 		t.Fatalf("snapshot attempts = %d, want 6", len(snapPub.snaps[0].Attempts))
+	}
+	for _, a := range snapPub.snaps[0].Attempts {
+		if !strings.HasPrefix(a.URL, "https://") {
+			t.Fatalf("snapshot attempt missing full URL: %+v", a)
+		}
 	}
 	snapBytes, _ := json.Marshal(snapPub.snaps[0])
 	if strings.Contains(string(snapBytes), "SECRET_VISIBLE_TEXT") {

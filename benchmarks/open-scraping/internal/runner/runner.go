@@ -652,6 +652,7 @@ func (r *Runner) ExecuteSnapshot(ctx context.Context, runID string) error {
 		snapAtts = append(snapAtts, snapshot.AttemptRecord{
 			ContenderSlug:   a.ContenderSlug,
 			Domain:          a.Domain,
+			URL:             a.URL,
 			Verdict:         a.Verdict,
 			VerdictReason:   a.VerdictReason,
 			VerdictSource:   a.VerdictSource,

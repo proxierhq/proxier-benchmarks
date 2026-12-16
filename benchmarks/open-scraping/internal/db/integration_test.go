@@ -2642,6 +2642,12 @@ func TestMigration0015AttemptLoadCapped(t *testing.T) {
 	}
 
 	store := db.NewStore(pool)
+	dbTargets, err := store.ListTargets(ctx, true)
+	if err != nil || len(dbTargets) == 0 {
+		t.Fatalf("ListTargets: (%d, %v)", len(dbTargets), err)
+	}
+	targetID := dbTargets[0].ID
+
 	run, err := store.CreateRun(ctx, db.Run{
 		RunType:        "daily",
 		Status:         "running",
@@ -2655,7 +2661,8 @@ func TestMigration0015AttemptLoadCapped(t *testing.T) {
 	if _, _, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
 		RunID:         run.ID,
 		ContenderSlug: contenders[0].Slug,
-		TargetURL:     "https://example.com/normal",
+		TargetID:      &targetID,
+		TargetURL:     dbTargets[0].URL,
 		Verdict:       "pass",
 		VerdictSource: "tier1",
 		TimingMS:      1200,
@@ -2692,11 +2699,19 @@ func TestMigration0015AttemptLoadCapped(t *testing.T) {
 	if len(snaps) != 2 {
 		t.Fatalf("ListSnapshotAttemptsByRun len = %d, want 2", len(snaps))
 	}
-	byURL := map[string]bool{}
+	byURL := map[string]db.SnapshotAttempt{}
 	for _, s := range snaps {
-		byURL[s.Domain] = s.LoadCapped
+		if s.URL == "" {
+			t.Fatalf("expected snapshot attempt to include full URL, got %+v", s)
+		}
+		byURL[s.URL] = s
 	}
-	if byURL["https://example.com/normal"] || !byURL["https://example.com/capped"] {
-		t.Fatalf("snapshot load_capped map = %+v, want normal=false, capped=true", byURL)
+	normalSnap, ok := byURL[dbTargets[0].URL]
+	if !ok || normalSnap.Domain != dbTargets[0].Domain || normalSnap.LoadCapped {
+		t.Fatalf("normal snapshot = (%+v, ok=%v), want domain=%q url=%q load_capped=false", normalSnap, ok, dbTargets[0].Domain, dbTargets[0].URL)
+	}
+	cappedSnap, ok := byURL["https://example.com/capped"]
+	if !ok || !cappedSnap.LoadCapped {
+		t.Fatalf("capped snapshot = (%+v, ok=%v), want load_capped=true", cappedSnap, ok)
 	}
 }
