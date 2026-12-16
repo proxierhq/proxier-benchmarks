@@ -2642,6 +2642,12 @@ func TestMigration0015AttemptLoadCapped(t *testing.T) {
 	}
 
 	store := db.NewStore(pool)
+	dbTargets, err := store.ListTargets(ctx, true)
+	if err != nil || len(dbTargets) == 0 {
+		t.Fatalf("ListTargets: (%d, %v)", len(dbTargets), err)
+	}
+	targetID := dbTargets[0].ID
+
 	run, err := store.CreateRun(ctx, db.Run{
 		RunType:        "daily",
 		Status:         "running",
@@ -2655,7 +2661,8 @@ func TestMigration0015AttemptLoadCapped(t *testing.T) {
 	if _, _, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
 		RunID:         run.ID,
 		ContenderSlug: contenders[0].Slug,
-		TargetURL:     "https://example.com/normal",
+		TargetID:      &targetID,
+		TargetURL:     dbTargets[0].URL,
 		Verdict:       "pass",
 		VerdictSource: "tier1",
 		TimingMS:      1200,
@@ -2667,7 +2674,7 @@ func TestMigration0015AttemptLoadCapped(t *testing.T) {
 	if _, _, err := store.InsertAttemptIdempotent(ctx, db.Attempt{
 		RunID:         run.ID,
 		ContenderSlug: contenders[0].Slug,
-		TargetURL:     "https://example.com/capped",
+		TargetURL:     "https://user:secret@example.com/capped?lang=en&api_key=sk_live_123#frag",
 		Verdict:       "pass",
 		VerdictSource: "tier1",
 		TimingMS:      25100,
@@ -2692,11 +2699,45 @@ func TestMigration0015AttemptLoadCapped(t *testing.T) {
 	if len(snaps) != 2 {
 		t.Fatalf("ListSnapshotAttemptsByRun len = %d, want 2", len(snaps))
 	}
-	byURL := map[string]bool{}
+	byURL := map[string]db.SnapshotAttempt{}
 	for _, s := range snaps {
-		byURL[s.Domain] = s.LoadCapped
+		if s.URL == "" {
+			t.Fatalf("expected snapshot attempt to include full URL, got %+v", s)
+		}
+		byURL[s.URL] = s
 	}
-	if byURL["https://example.com/normal"] || !byURL["https://example.com/capped"] {
-		t.Fatalf("snapshot load_capped map = %+v, want normal=false, capped=true", byURL)
+	normalSnap, ok := byURL[db.SanitizePublicTargetURL(dbTargets[0].URL)]
+	if !ok || normalSnap.Domain != dbTargets[0].Domain || normalSnap.LoadCapped {
+		t.Fatalf("normal snapshot = (%+v, ok=%v), want domain=%q url=%q load_capped=false", normalSnap, ok, dbTargets[0].Domain, dbTargets[0].URL)
+	}
+	cappedSnap, ok := byURL["https://example.com/capped?lang=en"]
+	if !ok || cappedSnap.Domain != "example.com" || !cappedSnap.LoadCapped {
+		t.Fatalf("capped snapshot = (%+v, ok=%v), want domain=example.com url=https://example.com/capped?lang=en load_capped=true", cappedSnap, ok)
+	}
+
+	// Mark run completed, mutate the catalog target URL, and verify GetLatestDailyMatrix
+	// still returns the attempt's recorded URL on the MatrixCell.
+	completedAt := time.Now().UTC()
+	if err := store.MarkRunCompleted(ctx, run.ID, completedAt); err != nil {
+		t.Fatalf("MarkRunCompleted: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE bench.targets SET url = $1 WHERE id = $2`, "https://"+dbTargets[0].Domain+"/changed-after-run", targetID); err != nil {
+		t.Fatalf("update target url: %v", err)
+	}
+	matrix, err := store.LatestDailyMatrix(ctx, "", "")
+	if err != nil {
+		t.Fatalf("LatestDailyMatrix: %v", err)
+	}
+	foundMatrixCell := false
+	for _, cell := range matrix.Cells {
+		if cell.Domain == dbTargets[0].Domain && cell.ContenderSlug == contenders[0].Slug {
+			foundMatrixCell = true
+			if want := db.SanitizePublicTargetURL(dbTargets[0].URL); cell.TargetURL != want {
+				t.Fatalf("matrix cell target_url = %q, want recorded attempt url %q", cell.TargetURL, want)
+			}
+		}
+	}
+	if !foundMatrixCell {
+		t.Fatalf("expected matrix cell for domain %q contender %q", dbTargets[0].Domain, contenders[0].Slug)
 	}
 }

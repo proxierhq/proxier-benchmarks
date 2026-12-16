@@ -161,6 +161,18 @@ func SanitizePublicTargetURL(raw string) string {
 	return u.String()
 }
 
+func extractPublicHostname(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
+}
+
 var _ ssrf.BlocklistMatcher = (*Store)(nil)
 
 // ListContenders returns contenders from `bench.contenders` ordered by slug.

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/proxierhq/proxier-benchmarks/benchmarks/open-scraping/internal/db"
 	"github.com/proxierhq/proxier-benchmarks/benchmarks/open-scraping/internal/metrics"
 )
 
@@ -42,6 +43,7 @@ type ContenderSummary struct {
 type AttemptRecord struct {
 	ContenderSlug   string   `json:"contender_slug"`
 	Domain          string   `json:"domain"`
+	URL             string   `json:"url,omitempty"`
 	Verdict         string   `json:"verdict"`
 	VerdictReason   string   `json:"verdict_reason,omitempty"`
 	VerdictSource   string   `json:"verdict_source"`
@@ -111,6 +113,9 @@ func (s DailySnapshot) Normalize() DailySnapshot {
 	} else {
 		copied := make([]AttemptRecord, len(out.Attempts))
 		copy(copied, out.Attempts)
+		for i := range copied {
+			copied[i].URL = db.SanitizePublicTargetURL(copied[i].URL)
+		}
 		out.Attempts = copied
 	}
 	if len(out.ExpectedContenders) > 0 {
