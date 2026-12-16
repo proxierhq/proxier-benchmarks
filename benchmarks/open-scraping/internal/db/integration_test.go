@@ -2724,9 +2724,9 @@ func TestMigration0015AttemptLoadCapped(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE bench.targets SET url = $1 WHERE id = $2`, "https://"+dbTargets[0].Domain+"/changed-after-run", targetID); err != nil {
 		t.Fatalf("update target url: %v", err)
 	}
-	matrix, err := store.GetLatestDailyMatrix(ctx, "", "")
+	matrix, err := store.LatestDailyMatrix(ctx, "", "")
 	if err != nil {
-		t.Fatalf("GetLatestDailyMatrix: %v", err)
+		t.Fatalf("LatestDailyMatrix: %v", err)
 	}
 	foundMatrixCell := false
 	for _, cell := range matrix.Cells {

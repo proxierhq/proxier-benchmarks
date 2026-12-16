@@ -190,7 +190,7 @@ func (s *Store) LatestDailyMatrix(ctx context.Context, category, antiBot string)
 			SELECT DISTINCT ON (t.domain, a.contender_slug)
 				a.id,
 				t.domain,
-				COALESCE(NULLIF(a.target_url, ''), t.url, '') AS target_url,
+				COALESCE(a.target_url, '') AS target_url,
 				a.contender_slug,
 				a.verdict,
 				a.verdict_source,
