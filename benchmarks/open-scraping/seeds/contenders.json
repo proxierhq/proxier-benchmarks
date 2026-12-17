@@ -289,10 +289,10 @@
   },
   {
     "slug": "seleniumbase",
-    "display_name": "SeleniumBase (UC Mode)",
+    "display_name": "SeleniumBase (CDP Mode)",
     "kind": "browser",
     "language": "python",
-    "default_mode": "Undetected Chromedriver (UC + CDP mode via Xvfb)",
+    "default_mode": "Pure CDP Mode (sb_cdp.Chrome via Xvfb)",
     "headed": true,
     "supports_screenshots": true,
     "memory_scope": "container_cgroup",

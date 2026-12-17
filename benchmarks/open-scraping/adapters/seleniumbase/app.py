@@ -1,4 +1,4 @@
-"""SeleniumBase UC + CDP mode adapter (headed via Xvfb)."""
+"""SeleniumBase Pure CDP Mode adapter (headed via Xvfb)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 import mycdp
-from seleniumbase import SB
+from seleniumbase import sb_cdp
 
 from _shared.py_runtime import (
     CDPNetworkIdleTracker,
@@ -39,12 +39,13 @@ from _shared.py_runtime import (
 
 
 def _format_sb_proxy(proxy_url: str) -> tuple[str | None, tuple[str, str] | None, str]:
-    """Parse proxy_url into (sb_proxy_arg, cdp_auth_fallback, host_port).
+    """Parse proxy_url into (sb_proxy_arg, cdp_auth_creds, host_port).
 
-    Decodes percent-encoded userinfo so SeleniumBase does not send literal '%40'
-    to the proxy. When decoded credentials contain delimiter characters ('@' or ':')
-    that SeleniumBase 4.59.2's split-based parser would misparse, pass only host:port
-    to SB(...) and supply decoded credentials through CDP Fetch.AuthRequired instead.
+    Always pass only host:port to sb_cdp.Chrome(proxy=...) and supply decoded
+    credentials solely through our own CDP Fetch.AuthRequired handler. Passing
+    user:pass@host:port directly to SeleniumBase 4.60.1 activates its built-in
+    auth handler, which responds with proxy credentials to origin (non-proxy)
+    HTTP auth challenges as well.
     """
     cleaned = (proxy_url or "").strip()
     if not cleaned:
@@ -55,14 +56,48 @@ def _format_sb_proxy(proxy_url: str) -> tuple[str | None, tuple[str, str] | None
     host = parsed.hostname
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    host_port = f"{host}:{parsed.port}" if parsed.port else host
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, None, ""
+    if port is None:
+        scheme = (parsed.scheme or "http").lower()
+        if scheme == "https":
+            port = 443
+        elif scheme in ("socks5", "socks5h", "socks4", "socks4a"):
+            port = 1080
+        else:
+            port = 80
+    host_port = f"{host}:{port}"
     if parsed.username is not None:
         user = unquote(parsed.username)
         pwd = unquote(parsed.password or "")
-        if "@" in user or ":" in user or "@" in pwd or ":" in pwd:
-            return host_port, (user, pwd), host_port
-        return f"{user}:{pwd}@{host_port}", None, host_port
+        return host_port, (user, pwd), host_port
     return host_port, None, host_port
+
+
+def _auth_challenge_matches_proxy(origin: str, proxy_host_port: str) -> bool:
+    """Return True only when a CDP AuthChallenge origin matches our configured proxy endpoint."""
+    raw_origin = (origin or "").strip()
+    raw_proxy = (proxy_host_port or "").strip()
+    if not raw_origin or not raw_proxy:
+        return False
+    try:
+        parsed_origin = urlparse(raw_origin if "://" in raw_origin else f"http://{raw_origin}")
+        parsed_proxy = urlparse(f"http://{raw_proxy}")
+        origin_host = parsed_origin.hostname
+        proxy_host = parsed_proxy.hostname
+        origin_port = parsed_origin.port
+        proxy_port = parsed_proxy.port
+    except ValueError:
+        return False
+    if not origin_host or not proxy_host or proxy_port is None:
+        return False
+    if origin_host.lower() != proxy_host.lower():
+        return False
+    if origin_port is None:
+        origin_port = 443 if parsed_origin.scheme.lower() == "https" else 80
+    return origin_port == proxy_port
 
 
 def _cdp_run_bounded(sb: Any, coro: Any, deadline: float, cap_sec: float | None = None) -> Any:
@@ -73,9 +108,19 @@ def _cdp_run_bounded(sb: Any, coro: Any, deadline: float, cap_sec: float | None 
         raise TimeoutError("seleniumbase CDP call exceeded scrape deadline")
     budget = min(rem, cap_sec) if cap_sec is not None else rem
     try:
-        return sb.cdp.loop.run_until_complete(asyncio.wait_for(coro, timeout=budget))
+        return sb.loop.run_until_complete(asyncio.wait_for(coro, timeout=budget))
     except asyncio.TimeoutError as exc:
         raise TimeoutError("seleniumbase CDP call timed out") from exc
+
+
+def _sleep_sb_cdp(sb: Any, step: float) -> None:
+    if step <= 0:
+        return
+    loop = getattr(sb, "loop", None)
+    if loop is not None and callable(getattr(loop, "run_until_complete", None)):
+        loop.run_until_complete(asyncio.sleep(step))
+    else:
+        sb.sleep(step)
 
 
 def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dict[str, Any]:
@@ -88,7 +133,7 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
         headers_before = dict(captured.get("headers") or {})
         cap_url_before = str(captured.get("url") or "").strip()
         if not captured.get("frame_navigated_seen") and not cap_url_before.lower().startswith("chrome-error://"):
-            sb_page = getattr(getattr(sb, "cdp", None), "page", None)
+            sb_page = getattr(sb, "page", None)
             target_url = str(
                 getattr(getattr(sb_page, "target", None), "url", "")
                 or getattr(sb_page, "url", "")
@@ -103,7 +148,7 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
         try:
             raw = _cdp_run_bounded(
                 sb,
-                sb.cdp.page.evaluate(RENDERED_SNAPSHOT_CDP_JS),
+                sb.page.evaluate(RENDERED_SNAPSHOT_CDP_JS),
                 deadline,
                 cap_sec=3.0,
             )
@@ -112,7 +157,7 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
             if attempt == 0 and is_navigation_in_flight_error(exc) and (deadline - time.monotonic()) > 0.3:
                 sleep_s = min(0.25, deadline - time.monotonic())
                 if sleep_s > 0:
-                    sb.cdp.sleep(sleep_s)
+                    _sleep_sb_cdp(sb, sleep_s)
                 continue
             parsed = None
 
@@ -123,18 +168,18 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
                     break
                 try:
                     html_val = str(
-                        _cdp_run_bounded(sb, sb.cdp.page.get_content(), deadline, cap_sec=3.0) or ""
+                        _cdp_run_bounded(sb, sb.page.get_content(), deadline, cap_sec=3.0) or ""
                     )
                     break
                 except Exception:
                     rem = deadline - time.monotonic()
                     if rem <= 0.3:
                         break
-                    sb.cdp.sleep(min(0.25, rem))
+                    _sleep_sb_cdp(sb, min(0.25, rem))
             title_val = ""
             if time.monotonic() < deadline:
                 try:
-                    raw_t = _cdp_run_bounded(sb, sb.cdp.page.evaluate("document.title"), deadline, cap_sec=1.5)
+                    raw_t = _cdp_run_bounded(sb, sb.page.evaluate("document.title"), deadline, cap_sec=1.5)
                     if isinstance(raw_t, str):
                         title_val = raw_t
                 except Exception:
@@ -142,7 +187,7 @@ def _read_sb_snapshot(sb: Any, captured: dict[str, Any], deadline: float) -> dic
             url_val = ""
             if time.monotonic() < deadline:
                 try:
-                    raw_u = _cdp_run_bounded(sb, sb.cdp.page.evaluate("window.location.href"), deadline, cap_sec=1.5)
+                    raw_u = _cdp_run_bounded(sb, sb.page.evaluate("window.location.href"), deadline, cap_sec=1.5)
                     if isinstance(raw_u, str):
                         url_val = raw_u.strip()
                         if url_val.lower().startswith("chrome-error://"):
@@ -207,7 +252,7 @@ def _capture_sb_screenshot_and_sync(
             try:
                 shot_b64 = _cdp_run_bounded(
                     sb,
-                    sb.cdp.page.send(mycdp.page.capture_screenshot(format_="png")),
+                    sb.page.send(mycdp.page.capture_screenshot(format_="png")),
                     deadline,
                     cap_sec=4.0,
                 )
@@ -223,7 +268,7 @@ def _capture_sb_screenshot_and_sync(
                     screenshot_retried = True
                     sleep_s = min(0.4, deadline - time.monotonic() - 0.2)
                     if sleep_s > 0:
-                        sb.cdp.sleep(sleep_s)
+                        _sleep_sb_cdp(sb, sleep_s)
                     continue
                 screenshot_bytes = None
                 break
@@ -265,10 +310,9 @@ def _capture_sb_screenshot_and_sync(
 
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     sb_kwargs: dict[str, Any] = {
-        "uc": True,
         "headed": True,
         "headless": False,
-        "page_load_strategy": "normal",
+        "sandbox": False,
     }
     sb_proxy, cdp_proxy_auth, proxy_host_port = _format_sb_proxy(req.proxy_url)
     if sb_proxy:
@@ -277,15 +321,14 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     timeout_sec = max(0.05, req.timeout_ms / 1000.0)
     deadline = time.monotonic() + timeout_sec
 
-    with SB(**sb_kwargs) as sb:
-        sb.activate_cdp_mode("about:blank")
-
+    sb = sb_cdp.Chrome("about:blank", **sb_kwargs)
+    try:
         captured = init_cdp_nav_state()
 
         if cdp_proxy_auth is not None:
             def _on_paused(event: mycdp.fetch.RequestPaused) -> None:
                 try:
-                    sb.cdp.loop.create_task(sb.cdp.page.send(mycdp.fetch.continue_request(request_id=event.request_id)))
+                    sb.loop.create_task(sb.page.send(mycdp.fetch.continue_request(request_id=event.request_id)))
                 except Exception:
                     pass
 
@@ -294,18 +337,19 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                     chal = getattr(event, "auth_challenge", None)
                     src = str(getattr(chal, "source", "") or "").lower()
                     origin = str(getattr(chal, "origin", "") or "").lower()
-                    if src == "proxy" and proxy_host_port.lower() in origin:
+                    if src == "proxy" and _auth_challenge_matches_proxy(origin, proxy_host_port):
                         resp = mycdp.fetch.AuthChallengeResponse(
                             response="ProvideCredentials",
                             username=cdp_proxy_auth[0],
                             password=cdp_proxy_auth[1],
                         )
-                    elif src == "proxy":
-                        resp = mycdp.fetch.AuthChallengeResponse(response="CancelAuth")
                     else:
-                        resp = mycdp.fetch.AuthChallengeResponse(response="Default")
-                    sb.cdp.loop.create_task(
-                        sb.cdp.page.send(
+                        # Cancel both unrecognized proxy challenges and origin HTTP auth
+                        # prompts so headed Chromium never leaks proxy credentials or
+                        # blocks on an interactive Basic Auth dialog.
+                        resp = mycdp.fetch.AuthChallengeResponse(response="CancelAuth")
+                    sb.loop.create_task(
+                        sb.page.send(
                             mycdp.fetch.continue_with_auth(
                                 request_id=event.request_id,
                                 auth_challenge_response=resp,
@@ -315,12 +359,12 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 except Exception:
                     pass
 
-            sb.cdp.add_handler(mycdp.fetch.RequestPaused, _on_paused)
-            sb.cdp.add_handler(mycdp.fetch.AuthRequired, _on_auth)
-            _cdp_run_bounded(sb, sb.cdp.page.send(mycdp.fetch.enable(handle_auth_requests=True)), deadline, cap_sec=3.0)
+            sb.add_handler(mycdp.fetch.RequestPaused, _on_paused)
+            sb.add_handler(mycdp.fetch.AuthRequired, _on_auth)
+            _cdp_run_bounded(sb, sb.page.send(mycdp.fetch.enable(handle_auth_requests=True)), deadline, cap_sec=3.0)
 
         try:
-            tree = _cdp_run_bounded(sb, sb.cdp.page.send(mycdp.page.get_frame_tree()), deadline, cap_sec=3.0)
+            tree = _cdp_run_bounded(sb, sb.page.send(mycdp.page.get_frame_tree()), deadline, cap_sec=3.0)
             frame = getattr(tree, "frame", None)
             fid = getattr(frame, "id_", None) or getattr(frame, "id", None)
             if fid:
@@ -330,7 +374,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
 
         try:
             if hasattr(mycdp, "page") and hasattr(mycdp.page, "enable"):
-                _cdp_run_bounded(sb, sb.cdp.page.send(mycdp.page.enable()), deadline, cap_sec=2.0)
+                _cdp_run_bounded(sb, sb.page.send(mycdp.page.enable()), deadline, cap_sec=2.0)
         except Exception:
             pass
 
@@ -402,19 +446,19 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             except Exception:
                 pass
 
-        sb.cdp.add_handler(mycdp.network.ResponseReceived, _on_response)
+        sb.add_handler(mycdp.network.ResponseReceived, _on_response)
         if hasattr(mycdp, "page") and hasattr(mycdp.page, "FrameNavigated"):
-            sb.cdp.add_handler(mycdp.page.FrameNavigated, _on_frame_navigated)
+            sb.add_handler(mycdp.page.FrameNavigated, _on_frame_navigated)
         if hasattr(mycdp, "page") and hasattr(mycdp.page, "NavigatedWithinDocument"):
-            sb.cdp.add_handler(mycdp.page.NavigatedWithinDocument, _on_same_doc_nav)
+            sb.add_handler(mycdp.page.NavigatedWithinDocument, _on_same_doc_nav)
         if hasattr(mycdp, "page") and hasattr(mycdp.page, "LoadEventFired"):
-            sb.cdp.add_handler(mycdp.page.LoadEventFired, _on_load_event)
+            sb.add_handler(mycdp.page.LoadEventFired, _on_load_event)
         if hasattr(mycdp, "network") and hasattr(mycdp.network, "RequestWillBeSent"):
-            sb.cdp.add_handler(mycdp.network.RequestWillBeSent, _on_req_started)
+            sb.add_handler(mycdp.network.RequestWillBeSent, _on_req_started)
         if hasattr(mycdp, "network") and hasattr(mycdp.network, "LoadingFinished"):
-            sb.cdp.add_handler(mycdp.network.LoadingFinished, _on_req_finished)
+            sb.add_handler(mycdp.network.LoadingFinished, _on_req_finished)
         if hasattr(mycdp, "network") and hasattr(mycdp.network, "LoadingFailed"):
-            sb.cdp.add_handler(mycdp.network.LoadingFailed, _on_req_finished)
+            sb.add_handler(mycdp.network.LoadingFailed, _on_req_finished)
 
         nav_timed_out = False
         load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
@@ -422,14 +466,14 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             raise TimeoutError(f"seleniumbase navigation exceeded timeout_ms={req.timeout_ms}")
         nav_deadline = min(deadline, time.monotonic() + load_budget_ms / 1000.0)
         try:
-            _cdp_run_bounded(sb, sb.cdp.page.get(req.url), nav_deadline)
+            _cdp_run_bounded(sb, sb.page.get(req.url), nav_deadline)
         except TimeoutError:
             nav_timed_out = True
 
         def _eval_sb_ready_state(rem_sec: float) -> str | None:
             res = _cdp_run_bounded(
                 sb,
-                sb.cdp.page.evaluate("document.readyState"),
+                sb.page.evaluate("document.readyState"),
                 min(deadline, time.monotonic() + rem_sec),
                 cap_sec=min(1.0, rem_sec),
             )
@@ -438,29 +482,26 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         def _drain_sb_cdp(step: float) -> None:
             if step <= 0:
                 return
-            loop = getattr(sb.cdp, "loop", None)
-            if loop is not None and callable(getattr(loop, "run_until_complete", None)):
-                if not load_state["fired"]:
-                    async def _wait_load_or_step() -> None:
-                        if load_state["fired"]:
-                            return
-                        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-                        sb_load_waiters.append(fut)
+            loop = getattr(sb, "loop", None)
+            if loop is not None and callable(getattr(loop, "run_until_complete", None)) and not load_state["fired"]:
+                async def _wait_load_or_step() -> None:
+                    if load_state["fired"]:
+                        return
+                    fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                    sb_load_waiters.append(fut)
+                    try:
+                        await asyncio.wait_for(fut, timeout=step)
+                    except asyncio.TimeoutError:
+                        pass
+                    finally:
                         try:
-                            await asyncio.wait_for(fut, timeout=step)
-                        except asyncio.TimeoutError:
+                            sb_load_waiters.remove(fut)
+                        except ValueError:
                             pass
-                        finally:
-                            try:
-                                sb_load_waiters.remove(fut)
-                            except ValueError:
-                                pass
 
-                    loop.run_until_complete(_wait_load_or_step())
-                else:
-                    loop.run_until_complete(asyncio.sleep(step))
+                loop.run_until_complete(_wait_load_or_step())
             else:
-                sb.cdp.sleep(step)
+                _sleep_sb_cdp(sb, step)
 
         # Shared readiness policy: capped load/readyState wait (LOAD_CAP_MS) + network-quiet settle.
         if nav_timed_out and not load_state["fired"]:
@@ -510,8 +551,12 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             step = min(1.0, settle_deadline - time.monotonic())
             if step <= 0:
                 break
-            sb.cdp.sleep(step)
-            snap = _read_sb_snapshot(sb, captured, deadline)
+            _sleep_sb_cdp(sb, step)
+            if (settle_deadline - time.monotonic()) <= 0.05:
+                break
+            next_snap = _read_sb_snapshot(sb, captured, settle_deadline)
+            if next_snap.get("html") or next_snap.get("has_inner_text") or next_snap.get("title"):
+                snap = next_snap
 
         screenshot_bytes, snap = _capture_sb_screenshot_and_sync(
             sb, req, captured, snap, deadline
@@ -550,11 +595,16 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             screenshot_bytes=screenshot_bytes,
             load_capped=load_capped,
         )
+    finally:
+        try:
+            sb.quit()
+        except Exception:
+            pass
 
 
 def scrape(req: ScrapeRequest) -> ScrapeResult:
-    # Isolate each UC + CDP browser run in its own process group so a stalled
-    # driver/browser teardown cannot deadlock the container's concurrency-1 lock.
+    # Isolate each Pure CDP Mode browser run in its own process group so a stalled
+    # browser teardown cannot deadlock the container's concurrency-1 lock.
     return run_scrape_in_subprocess(
         os.path.abspath(__file__),
         req,

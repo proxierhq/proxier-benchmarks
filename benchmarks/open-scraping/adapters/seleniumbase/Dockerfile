@@ -13,7 +13,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     xauth \
     chromium \
-    chromium-driver \
     fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
