@@ -15,7 +15,7 @@ import (
 // outside adapters/_shared/ — including multiline calls, aliased sleep imports/calls,
 // and direct wait_for_load_state / waitForLoadState invocations.
 var forbiddenWaitPattern = regexp.MustCompile(
-	`(?s)(?:from\s+(?:time|asyncio)\s+import\s*(?:\([^)]*\bsleep\b[^)]*\)|[^\n]*\bsleep\b)|\b(?:time|asyncio)\s*\.\s*sleep\s*\(|\bsleep\s*\(|wait_for_timeout\s*\(|waitForTimeout\s*\(|setTimeout\s*\(|wait_for_load_state\s*\(|waitForLoadState\s*\(|\bmax_wait\b|\bwait_until\b|\bwaitUntil\b|networkidle|\bnetwork_idle\b|\bdelay_before_return_html\b|sb\s*\.\s*cdp\s*\.\s*sleep\s*\(|sb\s*\.\s*cdp\s*\.\s*page\s*\.\s*wait\s*\()`,
+	`(?s)(?:from\s+(?:time|asyncio)\s+import\s*(?:\([^)]*\bsleep\b[^)]*\)|[^\n]*\bsleep\b)|\b(?:time|asyncio)\s*\.\s*sleep\s*\(|\bsleep\s*\(|wait_for_timeout\s*\(|waitForTimeout\s*\(|setTimeout\s*\(|wait_for_load_state\s*\(|waitForLoadState\s*\(|\bmax_wait\b|\bwait_until\b|\bwaitUntil\b|networkidle|\bnetwork_idle\b|\bdelay_before_return_html\b|sb\s*\.(?:\s*cdp\s*\.)?\s*sleep\s*\(|sb\s*\.(?:\s*cdp\s*\.)?\s*page\s*\.\s*wait\s*\()`,
 )
 
 type allowRule struct {
@@ -83,10 +83,8 @@ var allowedReadinessExceptions = map[string][]allowRule{
 		{exactLine: `"network_idle": False,`, reason: "explicitly disables Scrapling unbounded network_idle wait"},
 	},
 	"seleniumbase/app.py": {
-		{exactLine: "sb.cdp.sleep(sleep_s)", reason: "bounded navigation-retry wait"},
-		{exactLine: "sb.cdp.sleep(min(0.25, rem))", reason: "bounded HTML fallback retry wait"},
-		{exactLine: "loop.run_until_complete(asyncio.sleep(step))", reason: "pumps CDP asyncio loop inside shared wait_for_cdp_readiness_sync"},
-		{exactLine: "sb.cdp.sleep(step)", reason: "shared drain fallback or CHALLENGE_SETTLE_MAX_SEC poll step"},
+		{exactLine: "loop.run_until_complete(asyncio.sleep(step))", reason: "pumps CDP asyncio loop inside shared wait_for_cdp_readiness_sync and bounded retry/challenge waits"},
+		{exactLine: "sb.sleep(step)", reason: "fallback bounded wait when sb.loop is absent"},
 	},
 	"zendriver/app.py": {
 		{exactLine: "await asyncio.sleep(sleep_s)", reason: "bounded navigation-retry or CHALLENGE_SETTLE_MAX_SEC poll step"},

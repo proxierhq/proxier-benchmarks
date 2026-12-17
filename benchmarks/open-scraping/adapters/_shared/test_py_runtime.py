@@ -1679,7 +1679,7 @@ if __name__ == "__main__":
         mycdp_stub.fetch = types.SimpleNamespace()  # type: ignore[attr-defined]
         mycdp_stub.network = types.SimpleNamespace()  # type: ignore[attr-defined]
         sb_stub = types.ModuleType("seleniumbase")
-        sb_stub.SB = object  # type: ignore[attr-defined]
+        sb_stub.sb_cdp = types.SimpleNamespace(Chrome=object)  # type: ignore[attr-defined]
         prev_mycdp = sys.modules.get("mycdp")
         prev_sb = sys.modules.get("seleniumbase")
         sys.modules["mycdp"] = mycdp_stub
@@ -1724,11 +1724,9 @@ if __name__ == "__main__":
                         return base64.b64encode(b"SB_POST_PNG").decode("ascii")
 
                 fake_sb = types.SimpleNamespace(
-                    cdp=types.SimpleNamespace(
-                        loop=sb_loop,
-                        page=FakeSBPage(),
-                        sleep=lambda _s: None,
-                    )
+                    loop=sb_loop,
+                    page=FakeSBPage(),
+                    sleep=lambda _s: None,
                 )
                 sb_dl = time.monotonic() + 5.0
                 sb_pre = sb_mod._read_sb_snapshot(fake_sb, sb_cap, sb_dl)
@@ -2227,7 +2225,7 @@ if __name__ == "__main__":
         mycdp_stub.fetch = types.SimpleNamespace()  # type: ignore[attr-defined]
         mycdp_stub.network = types.SimpleNamespace()  # type: ignore[attr-defined]
         sb_stub = types.ModuleType("seleniumbase")
-        sb_stub.SB = object  # type: ignore[attr-defined]
+        sb_stub.sb_cdp = types.SimpleNamespace(Chrome=object)  # type: ignore[attr-defined]
         prev_mycdp = sys.modules.get("mycdp")
         prev_sb = sys.modules.get("seleniumbase")
         sys.modules["mycdp"] = mycdp_stub
@@ -2268,7 +2266,7 @@ if __name__ == "__main__":
                         return base64.b64encode(b"SB_B_PNG").decode("ascii")
 
                 fake_sb = types.SimpleNamespace(
-                    cdp=types.SimpleNamespace(loop=sb_loop, page=FailingPostSBPage(), sleep=lambda _s: None)
+                    loop=sb_loop, page=FailingPostSBPage(), sleep=lambda _s: None
                 )
                 sbdl = time.monotonic() + 5.0
                 sbpre = sb_mod._read_sb_snapshot(fake_sb, sb_cap, sbdl)
@@ -5191,40 +5189,41 @@ if __name__ == "__main__":
             else:
                 sys.modules["botasaurus_driver"] = prev_bota
 
-        # 6. SeleniumBase: _drain_sb_cdp pumps sb.cdp.loop during settle, and LoadEventFired before
-        # page.get TimeoutError reports load_capped=False.
+        # 6. SeleniumBase: Pure CDP Mode (sb_cdp.Chrome) launches with sandbox=False,
+        # _drain_sb_cdp pumps sb.loop during settle, LoadEventFired before page.get TimeoutError
+        # reports load_capped=False, and sb.quit() always runs (including on error).
         sb_loop_pumped = {"count": 0}
+        sb_chrome_calls: list[tuple[str, dict[str, object]]] = []
+        sb_quit_count = {"count": 0}
+        sb_fail_nav = {"enabled": False}
         _SBLoadEv = type("LoadEventFired", (), {})
         _SBReqStart = type("RequestWillBeSent", (), {})
         _SBReqEnd = type("LoadingFinished", (), {})
         _SBRespEv = type("ResponseReceived", (), {})
 
-        class _FakeSBContext:
-            def __init__(self, **_kw: object) -> None:
+        class _FakeSBChrome:
+            def __init__(self, url: str = "about:blank", **kw: object) -> None:
+                sb_chrome_calls.append((url, dict(kw)))
                 self._loop = asyncio.new_event_loop()
                 self._handlers: dict[object, object] = {}
-                self.cdp = self
                 self.loop = self._loop
                 self.page = self
-                self.target = types.SimpleNamespace(url="https://example.com/sb")
-                self.url = "https://example.com/sb"
+                self.target = types.SimpleNamespace(url="about:blank" if sb_fail_nav["enabled"] else "https://example.com/sb")
+                self.url = self.target.url
 
-            def __enter__(self) -> "_FakeSBContext":
-                return self
-
-            def __exit__(self, *args: object) -> None:
+            def quit(self) -> None:
+                sb_quit_count["count"] += 1
                 self._loop.close()
-
-            def activate_cdp_mode(self, _url: str) -> None:
-                return None
 
             def add_handler(self, ev: object, fn: object) -> None:
                 self._handlers[ev] = fn
 
             def sleep(self, _sec: float) -> None:
-                raise AssertionError("blocking sb.cdp.sleep must not be used when sb.cdp.loop is available")
+                raise AssertionError("blocking sb.sleep must not be used when sb.loop is available")
 
             async def get(self, url: str) -> None:
+                if sb_fail_nav["enabled"]:
+                    raise asyncio.TimeoutError("navigation never committed")
                 # Fire document response + LoadEventFired, schedule an inflight request that finishes
                 # on the event loop 50ms later, then raise TimeoutError from page.get's own idle wait.
                 self._handlers[_SBRespEv](  # type: ignore[operator]
@@ -5248,6 +5247,8 @@ if __name__ == "__main__":
             async def evaluate(self, expr: str) -> object:
                 if expr == "document.readyState":
                     return "complete"
+                if sb_fail_nav["enabled"]:
+                    return json.dumps({"html": "", "innerText": "", "title": "", "url": "about:blank"})
                 body = "SeleniumBase rendered article text with plenty of words so challenge settle does not trigger."
                 return json.dumps({
                     "html": f"<html><head><title>SB</title></head><body><main>{body}</main></body></html>",
@@ -5260,7 +5261,7 @@ if __name__ == "__main__":
                 return types.SimpleNamespace(frame=types.SimpleNamespace(id_="F1"))
 
         sb_stub = types.ModuleType("seleniumbase")
-        sb_stub.SB = _FakeSBContext  # type: ignore[attr-defined]
+        sb_stub.sb_cdp = types.SimpleNamespace(Chrome=_FakeSBChrome)  # type: ignore[attr-defined]
         mycdp_stub = types.ModuleType("mycdp")
         mycdp_stub.network = types.SimpleNamespace(  # type: ignore[attr-defined]
             enable=lambda: "net.enable",
@@ -5288,6 +5289,15 @@ if __name__ == "__main__":
             self.assertEqual(sb_res.http_status, 200)
             self.assertFalse(sb_res.load_capped)
             self.assertEqual(sb_loop_pumped["count"], 1)
+            self.assertEqual(sb_quit_count["count"], 1)
+            self.assertEqual(sb_chrome_calls[0][0], "about:blank")
+            self.assertEqual(sb_chrome_calls[0][1], {"headed": True, "headless": False, "sandbox": False})
+
+            # Verify sb.quit() is still called when navigation fails with TimeoutError.
+            sb_fail_nav["enabled"] = True
+            with self.assertRaises(TimeoutError):
+                sb_mod._scrape_in_worker(ScrapeRequest(url="https://example.com/sb-timeout", timeout_ms=5000))
+            self.assertEqual(sb_quit_count["count"], 2)
         finally:
             if prev_sb is None:
                 sys.modules.pop("seleniumbase", None)
@@ -5569,25 +5579,20 @@ if __name__ == "__main__":
 
         _SBLoadEvR2 = type("LoadEventFired", (), {})
         _SBRespEvR2 = type("ResponseReceived", (), {})
+        sb_r2_quit = {"count": 0}
 
         class _FakeSBR2:
-            def __init__(self, **_kw: object) -> None:
+            def __init__(self, _url: str = "about:blank", **_kw: object) -> None:
                 self._loop = asyncio.new_event_loop()
                 self._handlers: dict[object, object] = {}
-                self.cdp = self
                 self.loop = self._loop
                 self.page = self
                 self.target = types.SimpleNamespace(url="https://example.com/sb-final")
                 self.url = "https://example.com/sb-final"
 
-            def __enter__(self) -> "_FakeSBR2":
-                return self
-
-            def __exit__(self, *args: object) -> None:
+            def quit(self) -> None:
+                sb_r2_quit["count"] += 1
                 self._loop.close()
-
-            def activate_cdp_mode(self, _u: str) -> None:
-                return None
 
             def add_handler(self, ev: object, fn: object) -> None:
                 self._handlers[ev] = fn
@@ -5621,7 +5626,7 @@ if __name__ == "__main__":
                 return types.SimpleNamespace(frame=types.SimpleNamespace(id_="F1"))
 
         sb_stub = types.ModuleType("seleniumbase")
-        sb_stub.SB = _FakeSBR2  # type: ignore[attr-defined]
+        sb_stub.sb_cdp = types.SimpleNamespace(Chrome=_FakeSBR2)  # type: ignore[attr-defined]
         mycdp_stub = types.ModuleType("mycdp")
         mycdp_stub.network = types.SimpleNamespace(enable=lambda: "n", ResponseReceived=_SBRespEvR2)  # type: ignore[attr-defined]
         mycdp_stub.page = types.SimpleNamespace(enable=lambda: "p", get_frame_tree=lambda: "t", LoadEventFired=_SBLoadEvR2)  # type: ignore[attr-defined]
@@ -5644,6 +5649,7 @@ if __name__ == "__main__":
                 sb_mod.compute_load_timeout_ms = orig_sb_compute
             self.assertEqual(sb_res.http_status, 200)
             self.assertFalse(sb_res.load_capped)
+            self.assertEqual(sb_r2_quit["count"], 1)
         finally:
             if prev_sb is None:
                 sys.modules.pop("seleniumbase", None)
