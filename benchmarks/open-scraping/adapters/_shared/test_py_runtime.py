@@ -5780,6 +5780,18 @@ if __name__ == "__main__":
                 sb_mod._format_sb_proxy("http://a%40b:c%3Ad@proxy.example:8080"),
                 ("proxy.example:8080", ("a@b", "c:d"), "proxy.example:8080"),
             )
+            # Implicit proxy ports resolve once to scheme defaults for both launch and auth matching.
+            self.assertEqual(
+                sb_mod._format_sb_proxy("http://alice:secret@proxy.example"),
+                ("proxy.example:80", ("alice", "secret"), "proxy.example:80"),
+            )
+            self.assertEqual(
+                sb_mod._format_sb_proxy("https://alice:secret@proxy.example"),
+                ("proxy.example:443", ("alice", "secret"), "proxy.example:443"),
+            )
+            self.assertTrue(sb_mod._auth_challenge_matches_proxy("http://proxy.example", "proxy.example:80"))
+            self.assertFalse(sb_mod._auth_challenge_matches_proxy("http://proxy.example:8080", "proxy.example:80"))
+            self.assertFalse(sb_mod._auth_challenge_matches_proxy("http://proxy.example:80", "proxy.example"))
 
             res = sb_mod._scrape_in_worker(
                 ScrapeRequest(
@@ -5862,6 +5874,39 @@ if __name__ == "__main__":
                     self.assertLess(started_at, 100.0 + sb_mod.CHALLENGE_SETTLE_MAX_SEC)
                     self.assertLessEqual(passed_dl, 100.0 + sb_mod.CHALLENGE_SETTLE_MAX_SEC)
                 self.assertEqual(now["t"], 100.0 + sb_mod.CHALLENGE_SETTLE_MAX_SEC)
+
+                # Verify a capped settle read with <=20ms remaining does not erase the last valid snapshot.
+                now["t"] = 200.0
+                snap_calls.clear()
+
+                def _fake_sleep_near_cap(_sb: object, step: float) -> None:
+                    # Leave only 20ms before settle_deadline on the first sleep.
+                    if now["t"] < 217.9:
+                        now["t"] = 217.98
+                    else:
+                        now["t"] += step
+
+                sb_mod._sleep_sb_cdp = _fake_sleep_near_cap  # type: ignore[assignment]
+                sb_mod._read_sb_snapshot = orig_read  # type: ignore[assignment]
+
+                class _FakeChallengeEvalChrome(_FakeChallengeChrome):
+                    async def evaluate(self, expr: str) -> object:
+                        if expr == "document.readyState":
+                            return "complete"
+                        return json.dumps({
+                            "html": "<html><head><title>Just a moment...</title></head><body>Checking your browser</body></html>",
+                            "innerText": "Checking your browser",
+                            "title": "Just a moment...",
+                            "url": "https://target.example/challenge",
+                        })
+
+                sb_mod.sb_cdp.Chrome = _FakeChallengeEvalChrome  # type: ignore[attr-defined]
+                preserved = sb_mod._scrape_in_worker(
+                    ScrapeRequest(url="https://target.example/challenge", timeout_ms=30_000, capture_screenshot=False)
+                )
+                self.assertEqual(preserved.http_status, 403)
+                self.assertEqual(preserved.title, "Just a moment...")
+                self.assertGreater(preserved.body_bytes, 0)
             finally:
                 sb_mod.time.monotonic = orig_mono  # type: ignore[assignment]
                 sb_mod._sleep_sb_cdp = orig_sleep  # type: ignore[assignment]

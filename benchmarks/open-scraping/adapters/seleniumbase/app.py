@@ -56,7 +56,19 @@ def _format_sb_proxy(proxy_url: str) -> tuple[str | None, tuple[str, str] | None
     host = parsed.hostname
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    host_port = f"{host}:{parsed.port}" if parsed.port else host
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, None, ""
+    if port is None:
+        scheme = (parsed.scheme or "http").lower()
+        if scheme == "https":
+            port = 443
+        elif scheme in ("socks5", "socks5h", "socks4", "socks4a"):
+            port = 1080
+        else:
+            port = 80
+    host_port = f"{host}:{port}"
     if parsed.username is not None:
         user = unquote(parsed.username)
         pwd = unquote(parsed.password or "")
@@ -79,14 +91,12 @@ def _auth_challenge_matches_proxy(origin: str, proxy_host_port: str) -> bool:
         proxy_port = parsed_proxy.port
     except ValueError:
         return False
-    if not origin_host or not proxy_host:
+    if not origin_host or not proxy_host or proxy_port is None:
         return False
     if origin_host.lower() != proxy_host.lower():
         return False
     if origin_port is None:
         origin_port = 443 if parsed_origin.scheme.lower() == "https" else 80
-    if proxy_port is None:
-        return True
     return origin_port == proxy_port
 
 
@@ -542,9 +552,11 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             if step <= 0:
                 break
             _sleep_sb_cdp(sb, step)
-            if time.monotonic() >= settle_deadline:
+            if (settle_deadline - time.monotonic()) <= 0.05:
                 break
-            snap = _read_sb_snapshot(sb, captured, settle_deadline)
+            next_snap = _read_sb_snapshot(sb, captured, settle_deadline)
+            if next_snap.get("html") or next_snap.get("has_inner_text") or next_snap.get("title"):
+                snap = next_snap
 
         screenshot_bytes, snap = _capture_sb_screenshot_and_sync(
             sb, req, captured, snap, deadline
