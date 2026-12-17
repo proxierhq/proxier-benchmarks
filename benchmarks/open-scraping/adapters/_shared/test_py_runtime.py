@@ -5660,6 +5660,223 @@ if __name__ == "__main__":
             else:
                 sys.modules["mycdp"] = prev_mycdp
 
+    def test_seleniumbase_proxy_auth_and_challenge_settle_cap(self) -> None:
+        import asyncio
+        import importlib.util
+        import json
+        import sys
+        import types
+        from pathlib import Path
+
+        auth_responses: list[tuple[str, dict[str, object]]] = []
+        seen_chrome_kwargs: list[dict[str, object]] = []
+        _FetchPaused = type("RequestPaused", (), {})
+        _FetchAuth = type("AuthRequired", (), {})
+        _SBLoadEv = type("LoadEventFired", (), {})
+        _SBRespEv = type("ResponseReceived", (), {})
+
+        class _FakeAuthChrome:
+            def __init__(self, _url: str = "about:blank", **kw: object) -> None:
+                seen_chrome_kwargs.append(dict(kw))
+                self._loop = asyncio.new_event_loop()
+                self._handlers: dict[object, object] = {}
+                self.loop = self._loop
+                self.page = self
+                self.target = types.SimpleNamespace(url="https://target.example/page")
+                self.url = self.target.url
+
+            def quit(self) -> None:
+                self._loop.close()
+
+            def add_handler(self, ev: object, fn: object) -> None:
+                self._handlers[ev] = fn
+
+            def sleep(self, _s: float) -> None:
+                return None
+
+            async def send(self, cmd: object) -> object:
+                if isinstance(cmd, tuple) and cmd and cmd[0] == "continue_with_auth":
+                    auth_responses.append((str(cmd[1]), dict(cmd[2])))
+                return types.SimpleNamespace(frame=types.SimpleNamespace(id_="F1"))
+
+            async def get(self, url: str) -> None:
+                # 1. Legitimate proxy challenge -> ProvideCredentials.
+                self._handlers[_FetchAuth](  # type: ignore[operator]
+                    types.SimpleNamespace(
+                        request_id="req-proxy-ok",
+                        auth_challenge=types.SimpleNamespace(source="Proxy", origin="http://proxy.example:8080"),
+                    )
+                )
+                # 2. Proxy challenge with spoofed port prefix -> CancelAuth.
+                self._handlers[_FetchAuth](  # type: ignore[operator]
+                    types.SimpleNamespace(
+                        request_id="req-proxy-port-mismatch",
+                        auth_challenge=types.SimpleNamespace(source="Proxy", origin="http://proxy.example:80801"),
+                    )
+                )
+                # 3. Destination origin 401 Basic Auth -> CancelAuth (NEVER leak proxy credentials or hang headed prompt).
+                self._handlers[_FetchAuth](  # type: ignore[operator]
+                    types.SimpleNamespace(
+                        request_id="req-origin-401",
+                        auth_challenge=types.SimpleNamespace(source="Server", origin="https://target.example"),
+                    )
+                )
+                await asyncio.sleep(0)
+                self._handlers[_SBRespEv](  # type: ignore[operator]
+                    types.SimpleNamespace(
+                        type_="Document",
+                        frame_id="F1",
+                        loader_id="L1",
+                        response=types.SimpleNamespace(status=200, url=url, headers={"content-type": "text/html"}),
+                    )
+                )
+                self._handlers[_SBLoadEv](types.SimpleNamespace())  # type: ignore[operator]
+
+            async def evaluate(self, expr: str) -> object:
+                if expr == "document.readyState":
+                    return "complete"
+                body = "Authenticated proxy page body with enough content to skip challenge settle."
+                return json.dumps({
+                    "html": f"<html><head><title>Proxy OK</title></head><body><main>{body}</main></body></html>",
+                    "innerText": body,
+                    "title": "Proxy OK",
+                    "url": self.url,
+                })
+
+        mycdp_stub = types.ModuleType("mycdp")
+        mycdp_stub.fetch = types.SimpleNamespace(  # type: ignore[attr-defined]
+            RequestPaused=_FetchPaused,
+            AuthRequired=_FetchAuth,
+            enable=lambda handle_auth_requests=True: ("fetch.enable", handle_auth_requests),
+            continue_request=lambda request_id="": ("continue_request", request_id),
+            AuthChallengeResponse=lambda **kw: kw,
+            continue_with_auth=lambda request_id="", auth_challenge_response=None: (
+                "continue_with_auth",
+                request_id,
+                auth_challenge_response or {},
+            ),
+        )
+        mycdp_stub.network = types.SimpleNamespace(enable=lambda: "n", ResponseReceived=_SBRespEv)  # type: ignore[attr-defined]
+        mycdp_stub.page = types.SimpleNamespace(enable=lambda: "p", get_frame_tree=lambda: "t", LoadEventFired=_SBLoadEv)  # type: ignore[attr-defined]
+        sb_stub = types.ModuleType("seleniumbase")
+        sb_stub.sb_cdp = types.SimpleNamespace(Chrome=_FakeAuthChrome)  # type: ignore[attr-defined]
+        prev_sb = sys.modules.get("seleniumbase")
+        prev_mycdp = sys.modules.get("mycdp")
+        sys.modules["seleniumbase"] = sb_stub
+        sys.modules["mycdp"] = mycdp_stub
+        try:
+            sb_path = Path(ADAPTERS_DIR) / "seleniumbase" / "app.py"
+            sb_spec = importlib.util.spec_from_file_location("_test_sb_auth_cap", sb_path)
+            assert sb_spec is not None and sb_spec.loader is not None
+            sb_mod = importlib.util.module_from_spec(sb_spec)
+            sb_spec.loader.exec_module(sb_mod)
+
+            # Standard proxy creds must NOT be passed into sb_cdp.Chrome(proxy=...).
+            self.assertEqual(
+                sb_mod._format_sb_proxy("http://alice:secret@proxy.example:8080"),
+                ("proxy.example:8080", ("alice", "secret"), "proxy.example:8080"),
+            )
+            self.assertEqual(
+                sb_mod._format_sb_proxy("http://a%40b:c%3Ad@proxy.example:8080"),
+                ("proxy.example:8080", ("a@b", "c:d"), "proxy.example:8080"),
+            )
+
+            res = sb_mod._scrape_in_worker(
+                ScrapeRequest(
+                    url="https://target.example/page",
+                    proxy_url="http://alice:secret@proxy.example:8080",
+                    timeout_ms=5000,
+                )
+            )
+            self.assertEqual(res.http_status, 200)
+            self.assertEqual(seen_chrome_kwargs[0].get("proxy"), "proxy.example:8080")
+            by_id = dict(auth_responses)
+            self.assertEqual(
+                by_id["req-proxy-ok"],
+                {"response": "ProvideCredentials", "username": "alice", "password": "secret"},
+            )
+            self.assertEqual(by_id["req-proxy-port-mismatch"], {"response": "CancelAuth"})
+            self.assertEqual(by_id["req-origin-401"], {"response": "CancelAuth"})
+
+            # Clock-controlled challenge-settle check: never start a snapshot at/after settle_deadline,
+            # and every challenge-poll snapshot receives deadline <= settle_deadline.
+            now = {"t": 100.0}
+            snap_calls: list[tuple[float, float]] = []
+
+            class _FakeChallengeChrome(_FakeAuthChrome):
+                async def get(self, url: str) -> None:
+                    self._handlers[_SBRespEv](  # type: ignore[operator]
+                        types.SimpleNamespace(
+                            type_="Document",
+                            frame_id="F1",
+                            loader_id="L1",
+                            response=types.SimpleNamespace(
+                                status=403,
+                                url=url,
+                                headers={"content-type": "text/html", "cf-mitigated": "challenge"},
+                            ),
+                        )
+                    )
+                    self._handlers[_SBLoadEv](types.SimpleNamespace())  # type: ignore[operator]
+
+            sb_mod.sb_cdp.Chrome = _FakeChallengeChrome  # type: ignore[attr-defined]
+            orig_mono = sb_mod.time.monotonic
+            orig_sleep = sb_mod._sleep_sb_cdp
+            orig_read = sb_mod._read_sb_snapshot
+            orig_wait = sb_mod.wait_for_cdp_readiness_sync
+            try:
+                sb_mod.time.monotonic = lambda: now["t"]  # type: ignore[assignment]
+                sb_mod.wait_for_cdp_readiness_sync = lambda **_kw: False  # type: ignore[assignment]
+
+                def _fake_sleep(_sb: object, step: float) -> None:
+                    now["t"] += step
+
+                def _fake_read(_sb: object, _cap: dict[str, object], dl: float) -> dict[str, object]:
+                    snap_calls.append((now["t"], dl))
+                    return {
+                        "html": "<html><head><title>Just a moment...</title></head><body>Checking your browser</body></html>",
+                        "inner_text": "Checking your browser",
+                        "inner_text_len": 21,
+                        "has_inner_text": True,
+                        "title": "Just a moment...",
+                        "url": "https://target.example/challenge",
+                        "status": 403,
+                        "headers": {"cf-mitigated": "challenge"},
+                        "cap_url": "https://target.example/challenge",
+                        "nav_seq": 1,
+                        "nav_drifted": False,
+                    }
+
+                sb_mod._sleep_sb_cdp = _fake_sleep  # type: ignore[assignment]
+                sb_mod._read_sb_snapshot = _fake_read  # type: ignore[assignment]
+
+                chal_res = sb_mod._scrape_in_worker(
+                    ScrapeRequest(url="https://target.example/challenge", timeout_ms=30_000, capture_screenshot=False)
+                )
+                self.assertEqual(chal_res.http_status, 403)
+                # First call is initial snapshot (t=100, dl=130). All challenge-loop snapshots must
+                # start strictly before t=118 (100 + CHALLENGE_SETTLE_MAX_SEC) with dl == 118.0.
+                settle_snaps = snap_calls[1:]
+                self.assertGreater(len(settle_snaps), 0)
+                for started_at, passed_dl in settle_snaps:
+                    self.assertLess(started_at, 100.0 + sb_mod.CHALLENGE_SETTLE_MAX_SEC)
+                    self.assertLessEqual(passed_dl, 100.0 + sb_mod.CHALLENGE_SETTLE_MAX_SEC)
+                self.assertEqual(now["t"], 100.0 + sb_mod.CHALLENGE_SETTLE_MAX_SEC)
+            finally:
+                sb_mod.time.monotonic = orig_mono  # type: ignore[assignment]
+                sb_mod._sleep_sb_cdp = orig_sleep  # type: ignore[assignment]
+                sb_mod._read_sb_snapshot = orig_read  # type: ignore[assignment]
+                sb_mod.wait_for_cdp_readiness_sync = orig_wait  # type: ignore[assignment]
+        finally:
+            if prev_sb is None:
+                sys.modules.pop("seleniumbase", None)
+            else:
+                sys.modules["seleniumbase"] = prev_sb
+            if prev_mycdp is None:
+                sys.modules.pop("mycdp", None)
+            else:
+                sys.modules["mycdp"] = prev_mycdp
+
 
 if __name__ == "__main__":
     unittest.main()

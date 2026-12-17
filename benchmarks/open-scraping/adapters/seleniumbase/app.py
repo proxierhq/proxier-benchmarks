@@ -39,12 +39,13 @@ from _shared.py_runtime import (
 
 
 def _format_sb_proxy(proxy_url: str) -> tuple[str | None, tuple[str, str] | None, str]:
-    """Parse proxy_url into (sb_proxy_arg, cdp_auth_fallback, host_port).
+    """Parse proxy_url into (sb_proxy_arg, cdp_auth_creds, host_port).
 
-    Decodes percent-encoded userinfo so SeleniumBase does not send literal '%40'
-    to the proxy. When decoded credentials contain delimiter characters ('@' or ':')
-    that SeleniumBase's split-based parser would misparse, pass only host:port
-    to sb_cdp.Chrome(...) and supply decoded credentials through CDP Fetch.AuthRequired instead.
+    Always pass only host:port to sb_cdp.Chrome(proxy=...) and supply decoded
+    credentials solely through our own CDP Fetch.AuthRequired handler. Passing
+    user:pass@host:port directly to SeleniumBase 4.60.1 activates its built-in
+    auth handler, which responds with proxy credentials to origin (non-proxy)
+    HTTP auth challenges as well.
     """
     cleaned = (proxy_url or "").strip()
     if not cleaned:
@@ -59,10 +60,34 @@ def _format_sb_proxy(proxy_url: str) -> tuple[str | None, tuple[str, str] | None
     if parsed.username is not None:
         user = unquote(parsed.username)
         pwd = unquote(parsed.password or "")
-        if "@" in user or ":" in user or "@" in pwd or ":" in pwd:
-            return host_port, (user, pwd), host_port
-        return f"{user}:{pwd}@{host_port}", None, host_port
+        return host_port, (user, pwd), host_port
     return host_port, None, host_port
+
+
+def _auth_challenge_matches_proxy(origin: str, proxy_host_port: str) -> bool:
+    """Return True only when a CDP AuthChallenge origin matches our configured proxy endpoint."""
+    raw_origin = (origin or "").strip()
+    raw_proxy = (proxy_host_port or "").strip()
+    if not raw_origin or not raw_proxy:
+        return False
+    try:
+        parsed_origin = urlparse(raw_origin if "://" in raw_origin else f"http://{raw_origin}")
+        parsed_proxy = urlparse(f"http://{raw_proxy}")
+        origin_host = parsed_origin.hostname
+        proxy_host = parsed_proxy.hostname
+        origin_port = parsed_origin.port
+        proxy_port = parsed_proxy.port
+    except ValueError:
+        return False
+    if not origin_host or not proxy_host:
+        return False
+    if origin_host.lower() != proxy_host.lower():
+        return False
+    if origin_port is None:
+        origin_port = 443 if parsed_origin.scheme.lower() == "https" else 80
+    if proxy_port is None:
+        return True
+    return origin_port == proxy_port
 
 
 def _cdp_run_bounded(sb: Any, coro: Any, deadline: float, cap_sec: float | None = None) -> Any:
@@ -302,16 +327,17 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                     chal = getattr(event, "auth_challenge", None)
                     src = str(getattr(chal, "source", "") or "").lower()
                     origin = str(getattr(chal, "origin", "") or "").lower()
-                    if src == "proxy" and proxy_host_port.lower() in origin:
+                    if src == "proxy" and _auth_challenge_matches_proxy(origin, proxy_host_port):
                         resp = mycdp.fetch.AuthChallengeResponse(
                             response="ProvideCredentials",
                             username=cdp_proxy_auth[0],
                             password=cdp_proxy_auth[1],
                         )
-                    elif src == "proxy":
-                        resp = mycdp.fetch.AuthChallengeResponse(response="CancelAuth")
                     else:
-                        resp = mycdp.fetch.AuthChallengeResponse(response="Default")
+                        # Cancel both unrecognized proxy challenges and origin HTTP auth
+                        # prompts so headed Chromium never leaks proxy credentials or
+                        # blocks on an interactive Basic Auth dialog.
+                        resp = mycdp.fetch.AuthChallengeResponse(response="CancelAuth")
                     sb.loop.create_task(
                         sb.page.send(
                             mycdp.fetch.continue_with_auth(
@@ -516,7 +542,9 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             if step <= 0:
                 break
             _sleep_sb_cdp(sb, step)
-            snap = _read_sb_snapshot(sb, captured, deadline)
+            if time.monotonic() >= settle_deadline:
+                break
+            snap = _read_sb_snapshot(sb, captured, settle_deadline)
 
         screenshot_bytes, snap = _capture_sb_screenshot_and_sync(
             sb, req, captured, snap, deadline
