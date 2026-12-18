@@ -26,6 +26,66 @@ def _is_transient_geoip_error(exc: BaseException) -> bool:
     return any(tok in msg for tok in ("geoip", "proxy", "502", "503", "timed out", "connection"))
 
 
+def _disable_offline_mmdb_refresh() -> None:
+    """Prevent air-gapped runtime GitHub MMDB auto-updates when the baked database exists.
+
+    Camoufox checks build_epoch > UPDATE_DAYS (8 days) and unconditionally calls
+    download_mmdb() against github.com with no fallback to the existing local MMDB.
+    Inside an air-gapped adapter container, that crashes every proxied scrape once
+    the baked database ages past 8 days.
+    """
+    try:
+        from camoufox import geolocation as _geo
+    except Exception:
+        return
+    if getattr(_geo, "_proxier_offline_mmdb_guard", False):
+        return
+
+    orig_needs_update = getattr(_geo, "needs_update", None)
+    orig_download_mmdb = getattr(_geo, "download_mmdb", None)
+    get_mmdb_path = getattr(_geo, "get_mmdb_path", None)
+    if not callable(get_mmdb_path):
+        return
+
+    def _has_baked_mmdb(config: Any = None) -> bool:
+        try:
+            v4 = get_mmdb_path("ipv4", config)
+            v6 = get_mmdb_path("ipv6", config)
+            return bool(v4 is not None and v4.exists() and v6 is not None and v6.exists())
+        except Exception:
+            return False
+
+    if callable(orig_needs_update):
+        def _offline_safe_needs_update(config: Any = None) -> bool:
+            if _has_baked_mmdb(config):
+                return False
+            return bool(orig_needs_update(config))
+
+        _geo.needs_update = _offline_safe_needs_update
+
+    if callable(orig_download_mmdb):
+        def _offline_safe_download_mmdb(source: Any = None, activate: bool = True) -> Any:
+            cfg = None
+            try:
+                if source:
+                    get_by_name = getattr(_geo, "_get_geoip_config_by_name", None)
+                    if callable(get_by_name):
+                        cfg = get_by_name(source)
+                else:
+                    load_cfg = getattr(_geo, "load_geoip_config", None)
+                    if callable(load_cfg):
+                        cfg = load_cfg()
+            except Exception:
+                cfg = None
+            if _has_baked_mmdb(cfg):
+                return None
+            return orig_download_mmdb(source, activate=activate)
+
+        _geo.download_mmdb = _offline_safe_download_mmdb
+
+    _geo._proxier_offline_mmdb_guard = True
+
+
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     proxy_cfg = parse_proxy_url(req.proxy_url)
     launch_kwargs: dict[str, Any] = {
@@ -33,6 +93,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         "humanize": True,
     }
     if proxy_cfg:
+        _disable_offline_mmdb_refresh()
         launch_kwargs["proxy"] = proxy_cfg
         launch_kwargs["geoip"] = True
 

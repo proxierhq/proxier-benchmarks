@@ -27,6 +27,33 @@ def _is_transient_geoip_error(exc: BaseException) -> bool:
     return any(tok in msg for tok in ("geoip", "exit ip", "region", "proxy", "502", "503", "timed out"))
 
 
+def _disable_offline_mmdb_refresh() -> None:
+    """Keep using Clearcote's baked MMDB offline instead of failing after MMDB_MAX_AGE_DAYS."""
+    try:
+        from clearcote import geoip as _geo
+    except Exception:
+        return
+    if getattr(_geo, "_proxier_offline_mmdb_guard", False):
+        return
+
+    orig_ensure_mmdb = getattr(_geo, "_ensure_mmdb", None)
+    geo_cache_root = getattr(_geo, "_geo_cache_root", None)
+    if not callable(orig_ensure_mmdb) or not callable(geo_cache_root):
+        return
+
+    def _offline_safe_ensure_mmdb(quiet: bool) -> Any:
+        try:
+            mmdb = os.path.join(geo_cache_root(), "geoip-aio-all.mmdb")
+            if os.path.exists(mmdb):
+                return mmdb
+        except Exception:
+            pass
+        return orig_ensure_mmdb(quiet)
+
+    _geo._ensure_mmdb = _offline_safe_ensure_mmdb
+    _geo._proxier_offline_mmdb_guard = True
+
+
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
     deadline = time.monotonic() + max(0.05, req.timeout_ms / 1000.0)
     proxy_cfg = parse_proxy_url(req.proxy_url)
@@ -37,6 +64,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         "args": ["--no-sandbox", "--disable-dev-shm-usage"],
     }
     if proxy_cfg:
+        _disable_offline_mmdb_refresh()
         launch_kwargs["proxy"] = proxy_cfg
 
     last_exc: BaseException | None = None
