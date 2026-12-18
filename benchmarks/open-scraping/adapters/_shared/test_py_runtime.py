@@ -5922,6 +5922,129 @@ if __name__ == "__main__":
             else:
                 sys.modules["mycdp"] = prev_mycdp
 
+    def test_camoufox_and_clearcote_offline_mmdb_guards(self) -> None:
+        import importlib.util
+        import sys
+        import tempfile
+        import types
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cf_mmdb = root / "camoufox-combined.mmdb"
+            cf_mmdb.write_bytes(b"mmdb")
+            cc_mmdb = root / "geoip-aio-all.mmdb"
+            cc_mmdb.write_bytes(b"mmdb")
+
+            # 1. Camoufox: baked MMDB exists + expired build_epoch -> needs_update is False,
+            # download_mmdb does not hit network (including pre-imported bindings like camoufox.__main__);
+            # preserves (source, progress_callback, activate) signature; preserves ValueError on unknown
+            # named source; delegates when baked MMDB is missing.
+            cf_downloads: list[tuple[object, object, bool]] = []
+            cf_pkg = types.ModuleType("camoufox")
+            cf_sync = types.ModuleType("camoufox.sync_api")
+            cf_sync.Camoufox = object  # type: ignore[attr-defined]
+            cf_geo = types.ModuleType("camoufox.geolocation")
+            cf_geo.get_mmdb_path = lambda _ver="ipv4", _cfg=None: cf_mmdb  # type: ignore[attr-defined]
+            cf_geo.load_geoip_config = lambda: {"name": "GeoIP AIO by daijro"}  # type: ignore[attr-defined]
+
+            def _get_geoip_by_name(name: object = None) -> dict[str, object]:
+                if name and name != "GeoIP AIO by daijro":
+                    raise ValueError(f"GeoIP database '{name}' not found")
+                return {"name": "GeoIP AIO by daijro"}
+
+            cf_geo._get_geoip_config_by_name = _get_geoip_by_name  # type: ignore[attr-defined]
+            cf_geo.needs_update = lambda _cfg=None: True  # type: ignore[attr-defined]
+
+            def _fake_cf_download(
+                source: object = None,
+                progress_callback: object = None,
+                activate: bool = True,
+            ) -> None:
+                _get_geoip_by_name(source)
+                cf_downloads.append((source, progress_callback, activate))
+
+            cf_geo.download_mmdb = _fake_cf_download  # type: ignore[attr-defined]
+            cf_main = types.ModuleType("camoufox.__main__")
+            cf_main.download_mmdb = _fake_cf_download  # type: ignore[attr-defined]
+            cf_pkg.sync_api = cf_sync  # type: ignore[attr-defined]
+            cf_pkg.geolocation = cf_geo  # type: ignore[attr-defined]
+
+            saved = {k: sys.modules.get(k) for k in ("camoufox", "camoufox.sync_api", "camoufox.geolocation", "camoufox.__main__")}
+            sys.modules["camoufox"] = cf_pkg
+            sys.modules["camoufox.sync_api"] = cf_sync
+            sys.modules["camoufox.geolocation"] = cf_geo
+            sys.modules["camoufox.__main__"] = cf_main
+            try:
+                spec = importlib.util.spec_from_file_location("_test_camoufox_mmdb", Path(ADAPTERS_DIR) / "camoufox" / "app.py")
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+
+                mod._disable_offline_mmdb_refresh()
+                mod._disable_offline_mmdb_refresh()  # idempotent
+                self.assertFalse(cf_geo.needs_update())
+                cb = object()
+                cf_geo.download_mmdb(None, progress_callback=cb, activate=False)
+                cf_main.download_mmdb()  # pre-imported binding must also be guarded
+                self.assertEqual(len(cf_downloads), 0)
+
+                # Invalid named source must still raise ValueError even when default MMDB exists.
+                with self.assertRaises(ValueError):
+                    cf_geo.download_mmdb("nonexistent-db")
+
+                # When MMDB is missing, both positional and keyword signatures delegate accurately.
+                cf_mmdb.unlink()
+                self.assertTrue(cf_geo.needs_update())
+                cf_geo.download_mmdb(None, cb, False)
+                cf_geo.download_mmdb(None, progress_callback=cb, activate=True)
+                self.assertEqual(cf_downloads, [(None, cb, False), (None, cb, True)])
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = v
+
+            # 2. Clearcote: baked MMDB exists past MMDB_MAX_AGE_DAYS -> returns baked path
+            # without calling original downloader; when missing, delegates.
+            cc_downloads = {"count": 0}
+            cc_pkg = types.ModuleType("clearcote")
+            cc_pkg.launch = object  # type: ignore[attr-defined]
+            cc_geo = types.ModuleType("clearcote.geoip")
+            cc_geo._geo_cache_root = lambda: str(root)  # type: ignore[attr-defined]
+
+            def _fake_cc_ensure(_quiet: bool) -> object:
+                cc_downloads["count"] += 1
+                return None
+
+            cc_geo._ensure_mmdb = _fake_cc_ensure  # type: ignore[attr-defined]
+            cc_pkg.geoip = cc_geo  # type: ignore[attr-defined]
+
+            saved_cc = {k: sys.modules.get(k) for k in ("clearcote", "clearcote.geoip")}
+            sys.modules["clearcote"] = cc_pkg
+            sys.modules["clearcote.geoip"] = cc_geo
+            try:
+                spec = importlib.util.spec_from_file_location("_test_clearcote_mmdb", Path(ADAPTERS_DIR) / "clearcote" / "app.py")
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+
+                mod._disable_offline_mmdb_refresh()
+                mod._disable_offline_mmdb_refresh()  # idempotent
+                self.assertEqual(cc_geo._ensure_mmdb(True), str(cc_mmdb))
+                self.assertEqual(cc_downloads["count"], 0)
+
+                cc_mmdb.unlink()
+                self.assertIsNone(cc_geo._ensure_mmdb(True))
+                self.assertEqual(cc_downloads["count"], 1)
+            finally:
+                for k, v in saved_cc.items():
+                    if v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
