@@ -62,26 +62,42 @@ def _disable_offline_mmdb_refresh() -> None:
             return bool(orig_needs_update(config))
 
         _geo.needs_update = _offline_safe_needs_update
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is not None and mod_name.startswith("camoufox.") and getattr(mod, "needs_update", None) is orig_needs_update:
+                setattr(mod, "needs_update", _offline_safe_needs_update)
 
     if callable(orig_download_mmdb):
-        def _offline_safe_download_mmdb(source: Any = None, activate: bool = True) -> Any:
+        def _offline_safe_download_mmdb(
+            source: Any = None,
+            progress_callback: Any = None,
+            activate: bool = True,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
             cfg = None
-            try:
-                if source:
-                    get_by_name = getattr(_geo, "_get_geoip_config_by_name", None)
-                    if callable(get_by_name):
-                        cfg = get_by_name(source)
-                else:
+            if source:
+                get_by_name = getattr(_geo, "_get_geoip_config_by_name", None)
+                if not callable(get_by_name):
+                    return orig_download_mmdb(source, progress_callback, activate, *args, **kwargs)
+                try:
+                    cfg = get_by_name(source)
+                except Exception:
+                    return orig_download_mmdb(source, progress_callback, activate, *args, **kwargs)
+            else:
+                try:
                     load_cfg = getattr(_geo, "load_geoip_config", None)
                     if callable(load_cfg):
                         cfg = load_cfg()
-            except Exception:
-                cfg = None
+                except Exception:
+                    return orig_download_mmdb(source, progress_callback, activate, *args, **kwargs)
             if _has_baked_mmdb(cfg):
                 return None
-            return orig_download_mmdb(source, activate=activate)
+            return orig_download_mmdb(source, progress_callback, activate, *args, **kwargs)
 
         _geo.download_mmdb = _offline_safe_download_mmdb
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is not None and mod_name.startswith("camoufox.") and getattr(mod, "download_mmdb", None) is orig_download_mmdb:
+                setattr(mod, "download_mmdb", _offline_safe_download_mmdb)
 
     _geo._proxier_offline_mmdb_guard = True
 
