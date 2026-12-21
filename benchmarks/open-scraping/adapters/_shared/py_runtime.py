@@ -2549,6 +2549,8 @@ def navigate_and_capture_playwright_sync(
     req: ScrapeRequest,
     *,
     skip_goto: bool = False,
+    ensure_load_when_skip_goto: bool = False,
+    nav_deadline: float | None = None,
     initial_response: Any = None,
     tracker: dict[str, Any] | None = None,
     deadline: float | None = None,
@@ -2585,6 +2587,34 @@ def navigate_and_capture_playwright_sync(
                 partial_html = ""
             if not _has_committed_document(int(state.get("status") or 0), cur_url, partial_html):
                 raise
+    elif ensure_load_when_skip_goto and not hit_load_cap:
+        if nav_deadline is not None:
+            rem_load_ms = int((min(hard_deadline, nav_deadline) - time.monotonic()) * 1000)
+        else:
+            rem_load_ms = compute_load_timeout_ms(hard_deadline, timeout_sec, load_cap_ms=load_cap_ms)
+        if rem_load_ms <= 0:
+            ready_complete = False
+            if hasattr(page, "evaluate") and (hard_deadline - time.monotonic()) > 0.1:
+                try:
+                    ready_complete = str(page.evaluate("document.readyState") or "") == "complete"
+                except Exception:
+                    ready_complete = False
+            if not ready_complete:
+                hit_load_cap = True
+        elif hasattr(page, "wait_for_load_state"):
+            try:
+                page.wait_for_load_state("load", timeout=rem_load_ms)
+            except Exception as exc:
+                if not is_timeout_error(exc):
+                    raise
+                hit_load_cap = True
+                cur_url = _read_page_url_safe(page)
+                try:
+                    partial_html = safe_page_content_sync(page, retries=2, deadline=hard_deadline)
+                except Exception:
+                    partial_html = ""
+                if not _has_committed_document(int(state.get("status") or 0), cur_url, partial_html):
+                    raise
 
     # Shared post-load network-quiet settle (fresh 500ms quiet window with zero inflight requests,
     # capped at SETTLE_CAP_MS; skipped when load already hit LOAD_CAP_MS).

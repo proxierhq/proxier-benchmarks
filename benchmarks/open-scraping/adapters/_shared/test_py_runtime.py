@@ -5968,7 +5968,21 @@ if __name__ == "__main__":
             cf_geo.download_mmdb = _fake_cf_download  # type: ignore[attr-defined]
             cf_cli = types.ModuleType("camoucore.launcher.cli")
             cf_cli.download_mmdb = _fake_cf_download  # type: ignore[attr-defined]
+            # Also install a distinct legacy camoufox.geolocation module alongside camoucore to
+            # verify BOTH modules are guarded when co-installed (e.g., camoufox 0.5.9 + camoucore).
+            legacy_downloads = {"count": 0}
+            legacy_geo = types.ModuleType("camoufox.geolocation")
+            legacy_geo.get_mmdb_path = lambda _ver="ipv4", _cfg=None: cf_mmdb  # type: ignore[attr-defined]
+            legacy_geo.load_geoip_config = lambda: {"name": "GeoIP AIO by daijro"}  # type: ignore[attr-defined]
+            legacy_geo._get_geoip_config_by_name = _get_geoip_by_name  # type: ignore[attr-defined]
+            legacy_geo.needs_update = lambda _cfg=None: True  # type: ignore[attr-defined]
+
+            def _fake_legacy_download(*_a: object, **_kw: object) -> None:
+                legacy_downloads["count"] += 1
+
+            legacy_geo.download_mmdb = _fake_legacy_download  # type: ignore[attr-defined]
             cf_pkg.sync_api = cf_sync  # type: ignore[attr-defined]
+            cf_pkg.geolocation = legacy_geo  # type: ignore[attr-defined]
             ccore_pkg.geolocation = cf_geo  # type: ignore[attr-defined]
 
             saved = {
@@ -5984,7 +5998,7 @@ if __name__ == "__main__":
             }
             sys.modules["camoufox"] = cf_pkg
             sys.modules["camoufox.sync_api"] = cf_sync
-            sys.modules.pop("camoufox.geolocation", None)
+            sys.modules["camoufox.geolocation"] = legacy_geo
             sys.modules["camoucore"] = ccore_pkg
             sys.modules["camoucore.geolocation"] = cf_geo
             sys.modules["camoucore.launcher.cli"] = cf_cli
@@ -5997,10 +6011,13 @@ if __name__ == "__main__":
                 mod._disable_offline_mmdb_refresh()
                 mod._disable_offline_mmdb_refresh()  # idempotent
                 self.assertFalse(cf_geo.needs_update())
+                self.assertFalse(legacy_geo.needs_update())
                 cb = object()
                 cf_geo.download_mmdb(None, progress_callback=cb, activate=False)
                 cf_cli.download_mmdb()  # pre-imported binding must also be guarded
+                legacy_geo.download_mmdb()
                 self.assertEqual(len(cf_downloads), 0)
+                self.assertEqual(legacy_downloads["count"], 0)
 
                 # Invalid named source must still raise ValueError even when default MMDB exists.
                 with self.assertRaises(ValueError):
@@ -6057,6 +6074,134 @@ if __name__ == "__main__":
                         sys.modules.pop(k, None)
                     else:
                         sys.modules[k] = v
+
+    def test_scrapling_054_bounded_load_wait_and_load_capped(self) -> None:
+        import importlib.util
+        import sys
+        import types
+        from pathlib import Path
+
+        mode = {"case": "slow_ok"}
+        seen_session_kwargs: list[dict[str, object]] = []
+        seen_load_timeouts: list[int] = []
+        seen_settle_waits: list[int] = []
+
+        class _FakeScraplingPage:
+            def __init__(self, url: str) -> None:
+                self.url = url
+                self.main_frame = object()
+                self._listeners: dict[str, list[object]] = {}
+                self._resource_loaded = False
+
+            def on(self, ev: str, fn: object) -> None:
+                self._listeners.setdefault(ev, []).append(fn)
+
+            def set_default_navigation_timeout(self, _ms: int) -> None:
+                return None
+
+            def set_default_timeout(self, _ms: int) -> None:
+                return None
+
+            def wait_for_load_state(self, state: str = "load", timeout: int = 0) -> None:
+                if state == "load":
+                    seen_load_timeouts.append(timeout)
+                    if mode["case"] == "slow_cap":
+                        raise TimeoutError(f"Page.wait_for_load_state: Timeout {timeout}ms exceeded.")
+                    # Simulate slow resource completing before LOAD_CAP_MS.
+                    self._resource_loaded = True
+                    for fn in self._listeners.get("load", []):
+                        fn()  # type: ignore[operator]
+
+            def wait_for_timeout(self, ms: int) -> None:
+                seen_settle_waits.append(ms)
+
+            def evaluate(self, _expr: str) -> dict[str, object]:
+                marker = "LATE_RESOURCE_LOADED" if self._resource_loaded else "DCL_ONLY"
+                body = f"Scrapling 0.5.4 rendered article body {marker} with enough visible text to skip challenge settle."
+                return {
+                    "html": f"<html><head><title>Scrapling Test</title></head><body><main>{body}</main></body></html>",
+                    "innerText": body,
+                    "title": "Scrapling Test",
+                    "url": self.url,
+                }
+
+            def content(self) -> str:
+                return str(self.evaluate("")["html"])
+
+            def title(self) -> str:
+                return "Scrapling Test"
+
+        class _FakeStealthySession:
+            def __init__(self, **kw: object) -> None:
+                seen_session_kwargs.append(dict(kw))
+                self._page_setup = kw.get("page_setup")
+                self._page_action = kw.get("page_action")
+
+            def __enter__(self) -> "_FakeStealthySession":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def fetch(self, url: str, timeout: int = 0) -> object:
+                # Mimic Scrapling 0.5.4: goto stops at domcontentloaded (load_dom=False),
+                # then page_action runs before full `load` has completed.
+                page = _FakeScraplingPage(url)
+                if callable(self._page_setup):
+                    self._page_setup(page)
+                resp = types.SimpleNamespace(
+                    status=200,
+                    headers={"content-type": "text/html"},
+                    url=url,
+                    frame=page.main_frame,
+                    request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                )
+                for fn in page._listeners.get("response", []):
+                    fn(resp)  # type: ignore[operator]
+                for fn in page._listeners.get("domcontentloaded", []):
+                    fn()  # type: ignore[operator]
+                if callable(self._page_action):
+                    self._page_action(page)
+                return types.SimpleNamespace(status=200, headers={"content-type": "text/html"}, url=url, body=b"")
+
+        scrapling_pkg = types.ModuleType("scrapling")
+        scrapling_fetchers = types.ModuleType("scrapling.fetchers")
+        scrapling_fetchers.StealthySession = _FakeStealthySession  # type: ignore[attr-defined]
+        scrapling_pkg.fetchers = scrapling_fetchers  # type: ignore[attr-defined]
+        saved = {k: sys.modules.get(k) for k in ("scrapling", "scrapling.fetchers")}
+        sys.modules["scrapling"] = scrapling_pkg
+        sys.modules["scrapling.fetchers"] = scrapling_fetchers
+        try:
+            spec = importlib.util.spec_from_file_location("_test_scrapling_054", Path(ADAPTERS_DIR) / "scrapling" / "app.py")
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            # Case 1: Slow resource finishes within LOAD_CAP_MS -> waits for load, includes resource, load_capped=False.
+            from _shared.py_runtime import LOAD_CAP_MS
+            res_ok = mod._scrape_in_worker(ScrapeRequest(url="https://example.com/slow-ok", timeout_ms=30_000))
+            self.assertEqual(seen_session_kwargs[0].get("load_dom"), False)
+            self.assertEqual(len(seen_load_timeouts), 1)
+            self.assertGreater(seen_load_timeouts[0], 0)
+            self.assertLessEqual(seen_load_timeouts[0], LOAD_CAP_MS)
+            self.assertIn("LATE_RESOURCE_LOADED", res_ok.html)
+            self.assertFalse(res_ok.load_capped)
+
+            # Case 2: Slow resource exceeds LOAD_CAP_MS -> wait_for_load_state times out,
+            # skips post-load settle, rescues committed DOM, and reports load_capped=True.
+            seen_settle_waits.clear()
+            mode["case"] = "slow_cap"
+            res_cap = mod._scrape_in_worker(ScrapeRequest(url="https://example.com/slow-cap", timeout_ms=30_000))
+            self.assertEqual(len(seen_load_timeouts), 2)
+            self.assertIn("DCL_ONLY", res_cap.html)
+            self.assertTrue(res_cap.load_capped)
+            self.assertEqual(seen_settle_waits, [])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
 
 
 if __name__ == "__main__":
