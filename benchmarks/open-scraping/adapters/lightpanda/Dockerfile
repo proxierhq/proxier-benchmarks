@@ -2,7 +2,7 @@
 
 FROM node:22-bookworm-slim
 
-ARG LIGHTPANDA_VERSION=1.0.7
+ARG LIGHTPANDA_VERSION=1.0.10
 ARG LIGHTPANDA_RELEASE_URL=https://github.com/lightpanda-io/browser/releases/download/${LIGHTPANDA_VERSION}/lightpanda-x86_64-linux
 
 ENV NODE_ENV=production \
