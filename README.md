@@ -21,32 +21,32 @@ Open, reproducible web data benchmarks, runner engines, tool adapters, methodolo
 ## Open Scraping — Latest Results
 
 <!-- open-scraping:results:start -->
-Run of 2026-12-20 · methodology v1.1 · 150 sites
+Run of 2026-12-21 · methodology v1.1 · 150 sites
 
 | Rank | Tool | Success | Median time (s) | Median memory (MB) |
 | ---: | :--- | ---: | ---: | ---: |
-| 1 | Invisible Playwright | 83.3% (125/150) | 16.7 | 1,048 |
-| 2 | Camoufox | 80.0% (120/150) | 16.0 | 1,185 |
-| 3 | ShardBrowser | 78.0% (117/150) | 14.2 | 1,311 |
-| 4 | Clearcote | 77.3% (116/150) | 15.5 | 864 |
-| 5 | Scrapling | 74.0% (111/150) | 22.3 | 1,014 |
-| 6 | Patchright | 72.7% (109/150) | 13.7 | 698 |
-| 7 | Crawl4AI | 72.7% (109/150) | 15.4 | 811 |
-| 8 | Chrome (control) | 70.7% (106/150) | 12.3 | 838 |
-| 9 | Zendriver | 70.0% (105/150) | 12.0 | 569 |
-| 10 | CloakBrowser (0.6.5) | 69.3% (104/150) | 15.1 | 726 |
-| 11 | SeleniumBase (CDP Mode) | 67.3% (101/150) | 13.9 | 595 |
-| 12 | Crawlee | 66.7% (100/150) | 11.6 | 804 |
-| 13 | Lightpanda | 65.3% (98/150) | 8.5 | 204 |
-| 14 | Botasaurus | 65.3% (98/150) | 17.8 | 810 |
-| 15 | Playwright | 62.7% (94/150) | 11.8 | 701 |
-| 16 | curl_cffi | 60.0% (90/150) | 1.7 | 65 |
-| 17 | wreq | 54.7% (82/150) | 1.7 | 28 |
-| 18 | Obscura | 48.7% (73/150) | 10.9 | 230 |
-| 19 | Firecrawl (Self-Hosted) | 44.0% (66/150) | 8.5 | 2,218 |
-| 20 | Scrapy | 35.3% (53/150) | 2.3 | 168 |
+| 1 | Invisible Playwright | 85.3% (128/150) | 17.4 | 1,023 |
+| 2 | Camoufox | 79.3% (119/150) | 16.2 | 1,176 |
+| 3 | Patchright | 76.7% (115/150) | 13.9 | 710 |
+| 4 | Clearcote | 76.7% (115/150) | 16.3 | 860 |
+| 5 | ShardBrowser | 74.7% (112/150) | 14.4 | 1,307 |
+| 6 | Crawl4AI | 74.0% (111/150) | 15.5 | 820 |
+| 7 | Scrapling | 74.0% (111/150) | 20.8 | 1,013 |
+| 8 | SeleniumBase (CDP Mode) | 72.0% (108/150) | 14.8 | 596 |
+| 9 | Zendriver | 71.3% (107/150) | 11.4 | 571 |
+| 10 | CloakBrowser (0.6.5) | 70.0% (105/150) | 14.1 | 723 |
+| 11 | Crawlee | 68.7% (103/150) | 11.5 | 795 |
+| 12 | Botasaurus | 66.7% (100/150) | 17.4 | 802 |
+| 13 | Lightpanda | 65.3% (98/150) | 8.4 | 194 |
+| 14 | Chrome (control) | 64.7% (97/150) | 12.5 | 896 |
+| 15 | Playwright | 62.7% (94/150) | 13.5 | 695 |
+| 16 | curl_cffi | 58.0% (87/150) | 1.7 | 66 |
+| 17 | wreq | 56.7% (85/150) | 1.8 | 28 |
+| 18 | Obscura | 53.3% (80/150) | 13.2 | 252 |
+| 19 | Firecrawl (Self-Hosted) | 48.0% (72/150) | 9.7 | 2,254 |
+| 20 | Scrapy | 36.7% (55/150) | 2.2 | 168 |
 
-[Leaderboard](https://proxier.com/benchmarks/open-scraping) · [Raw JSON (2026-12-20)](./benchmarks/open-scraping/results/daily/2026-12-20.json)
+[Leaderboard](https://proxier.com/benchmarks/open-scraping) · [Raw JSON (2026-12-21)](./benchmarks/open-scraping/results/daily/2026-12-21.json)
 <!-- open-scraping:results:end -->
 
 ## Repository Structure
