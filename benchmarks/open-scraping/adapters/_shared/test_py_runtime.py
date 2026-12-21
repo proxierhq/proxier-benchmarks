@@ -5936,15 +5936,16 @@ if __name__ == "__main__":
             cc_mmdb = root / "geoip-aio-all.mmdb"
             cc_mmdb.write_bytes(b"mmdb")
 
-            # 1. Camoufox: baked MMDB exists + expired build_epoch -> needs_update is False,
-            # download_mmdb does not hit network (including pre-imported bindings like camoufox.__main__);
-            # preserves (source, progress_callback, activate) signature; preserves ValueError on unknown
-            # named source; delegates when baked MMDB is missing.
+            # 1. Camoufox (camoucore.geolocation in 0.5.11+): baked MMDB exists + expired
+            # build_epoch -> needs_update is False, download_mmdb does not hit network (including
+            # pre-imported bindings like camoucore.launcher.cli); preserves (source, progress_callback,
+            # activate) signature; preserves ValueError on unknown named source; delegates when missing.
             cf_downloads: list[tuple[object, object, bool]] = []
             cf_pkg = types.ModuleType("camoufox")
             cf_sync = types.ModuleType("camoufox.sync_api")
             cf_sync.Camoufox = object  # type: ignore[attr-defined]
-            cf_geo = types.ModuleType("camoufox.geolocation")
+            ccore_pkg = types.ModuleType("camoucore")
+            cf_geo = types.ModuleType("camoucore.geolocation")
             cf_geo.get_mmdb_path = lambda _ver="ipv4", _cfg=None: cf_mmdb  # type: ignore[attr-defined]
             cf_geo.load_geoip_config = lambda: {"name": "GeoIP AIO by daijro"}  # type: ignore[attr-defined]
 
@@ -5965,16 +5966,28 @@ if __name__ == "__main__":
                 cf_downloads.append((source, progress_callback, activate))
 
             cf_geo.download_mmdb = _fake_cf_download  # type: ignore[attr-defined]
-            cf_main = types.ModuleType("camoufox.__main__")
-            cf_main.download_mmdb = _fake_cf_download  # type: ignore[attr-defined]
+            cf_cli = types.ModuleType("camoucore.launcher.cli")
+            cf_cli.download_mmdb = _fake_cf_download  # type: ignore[attr-defined]
             cf_pkg.sync_api = cf_sync  # type: ignore[attr-defined]
-            cf_pkg.geolocation = cf_geo  # type: ignore[attr-defined]
+            ccore_pkg.geolocation = cf_geo  # type: ignore[attr-defined]
 
-            saved = {k: sys.modules.get(k) for k in ("camoufox", "camoufox.sync_api", "camoufox.geolocation", "camoufox.__main__")}
+            saved = {
+                k: sys.modules.get(k)
+                for k in (
+                    "camoufox",
+                    "camoufox.sync_api",
+                    "camoufox.geolocation",
+                    "camoucore",
+                    "camoucore.geolocation",
+                    "camoucore.launcher.cli",
+                )
+            }
             sys.modules["camoufox"] = cf_pkg
             sys.modules["camoufox.sync_api"] = cf_sync
-            sys.modules["camoufox.geolocation"] = cf_geo
-            sys.modules["camoufox.__main__"] = cf_main
+            sys.modules.pop("camoufox.geolocation", None)
+            sys.modules["camoucore"] = ccore_pkg
+            sys.modules["camoucore.geolocation"] = cf_geo
+            sys.modules["camoucore.launcher.cli"] = cf_cli
             try:
                 spec = importlib.util.spec_from_file_location("_test_camoufox_mmdb", Path(ADAPTERS_DIR) / "camoufox" / "app.py")
                 assert spec is not None and spec.loader is not None
@@ -5986,7 +5999,7 @@ if __name__ == "__main__":
                 self.assertFalse(cf_geo.needs_update())
                 cb = object()
                 cf_geo.download_mmdb(None, progress_callback=cb, activate=False)
-                cf_main.download_mmdb()  # pre-imported binding must also be guarded
+                cf_cli.download_mmdb()  # pre-imported binding must also be guarded
                 self.assertEqual(len(cf_downloads), 0)
 
                 # Invalid named source must still raise ValueError even when default MMDB exists.

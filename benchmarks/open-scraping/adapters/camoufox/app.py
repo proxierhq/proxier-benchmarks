@@ -29,14 +29,18 @@ def _is_transient_geoip_error(exc: BaseException) -> bool:
 def _disable_offline_mmdb_refresh() -> None:
     """Prevent air-gapped runtime GitHub MMDB auto-updates when the baked database exists.
 
-    Camoufox checks build_epoch > UPDATE_DAYS (8 days) and unconditionally calls
-    download_mmdb() against github.com with no fallback to the existing local MMDB.
-    Inside an air-gapped adapter container, that crashes every proxied scrape once
-    the baked database ages past 8 days.
+    Camoufox (camoucore in 0.5.11+, camoufox.geolocation in earlier releases) checks
+    build_epoch > UPDATE_DAYS (8 days) and attempts to refresh the MMDB from github.com.
+    Inside an air-gapped adapter container, we always keep using the baked local MMDB.
     """
-    try:
-        from camoufox import geolocation as _geo
-    except Exception:
+    _geo = None
+    for mod_path in ("camoucore.geolocation", "camoufox.geolocation"):
+        try:
+            _geo = __import__(mod_path, fromlist=["get_mmdb_path"])
+            break
+        except Exception:
+            continue
+    if _geo is None:
         return
     if getattr(_geo, "_proxier_offline_mmdb_guard", False):
         return
@@ -63,7 +67,11 @@ def _disable_offline_mmdb_refresh() -> None:
 
         _geo.needs_update = _offline_safe_needs_update
         for mod_name, mod in list(sys.modules.items()):
-            if mod is not None and mod_name.startswith("camoufox.") and getattr(mod, "needs_update", None) is orig_needs_update:
+            if (
+                mod is not None
+                and mod_name.startswith(("camoucore.", "camoufox.", "camoucat."))
+                and getattr(mod, "needs_update", None) is orig_needs_update
+            ):
                 setattr(mod, "needs_update", _offline_safe_needs_update)
 
     if callable(orig_download_mmdb):
@@ -96,7 +104,11 @@ def _disable_offline_mmdb_refresh() -> None:
 
         _geo.download_mmdb = _offline_safe_download_mmdb
         for mod_name, mod in list(sys.modules.items()):
-            if mod is not None and mod_name.startswith("camoufox.") and getattr(mod, "download_mmdb", None) is orig_download_mmdb:
+            if (
+                mod is not None
+                and mod_name.startswith(("camoucore.", "camoufox.", "camoucat."))
+                and getattr(mod, "download_mmdb", None) is orig_download_mmdb
+            ):
                 setattr(mod, "download_mmdb", _offline_safe_download_mmdb)
 
     _geo._proxier_offline_mmdb_guard = True
