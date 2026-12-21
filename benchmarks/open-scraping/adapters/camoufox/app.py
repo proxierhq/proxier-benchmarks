@@ -26,18 +26,7 @@ def _is_transient_geoip_error(exc: BaseException) -> bool:
     return any(tok in msg for tok in ("geoip", "proxy", "502", "503", "timed out", "connection"))
 
 
-def _disable_offline_mmdb_refresh() -> None:
-    """Prevent air-gapped runtime GitHub MMDB auto-updates when the baked database exists.
-
-    Camoufox checks build_epoch > UPDATE_DAYS (8 days) and unconditionally calls
-    download_mmdb() against github.com with no fallback to the existing local MMDB.
-    Inside an air-gapped adapter container, that crashes every proxied scrape once
-    the baked database ages past 8 days.
-    """
-    try:
-        from camoufox import geolocation as _geo
-    except Exception:
-        return
+def _guard_mmdb_module(_geo: Any) -> None:
     if getattr(_geo, "_proxier_offline_mmdb_guard", False):
         return
 
@@ -63,7 +52,11 @@ def _disable_offline_mmdb_refresh() -> None:
 
         _geo.needs_update = _offline_safe_needs_update
         for mod_name, mod in list(sys.modules.items()):
-            if mod is not None and mod_name.startswith("camoufox.") and getattr(mod, "needs_update", None) is orig_needs_update:
+            if (
+                mod is not None
+                and mod_name.startswith(("camoucore.", "camoufox.", "camoucat."))
+                and getattr(mod, "needs_update", None) is orig_needs_update
+            ):
                 setattr(mod, "needs_update", _offline_safe_needs_update)
 
     if callable(orig_download_mmdb):
@@ -96,10 +89,29 @@ def _disable_offline_mmdb_refresh() -> None:
 
         _geo.download_mmdb = _offline_safe_download_mmdb
         for mod_name, mod in list(sys.modules.items()):
-            if mod is not None and mod_name.startswith("camoufox.") and getattr(mod, "download_mmdb", None) is orig_download_mmdb:
+            if (
+                mod is not None
+                and mod_name.startswith(("camoucore.", "camoufox.", "camoucat."))
+                and getattr(mod, "download_mmdb", None) is orig_download_mmdb
+            ):
                 setattr(mod, "download_mmdb", _offline_safe_download_mmdb)
 
     _geo._proxier_offline_mmdb_guard = True
+
+
+def _disable_offline_mmdb_refresh() -> None:
+    """Prevent air-gapped runtime GitHub MMDB auto-updates when the baked database exists.
+
+    Guards both camoucore.geolocation (Camoufox 0.5.11+) and camoufox.geolocation
+    (earlier releases) whenever present in the environment so neither can attempt
+    an offline GitHub refresh once build_epoch ages past UPDATE_DAYS (8 days).
+    """
+    for mod_path in ("camoucore.geolocation", "camoufox.geolocation"):
+        try:
+            _geo = __import__(mod_path, fromlist=["get_mmdb_path"])
+        except Exception:
+            continue
+        _guard_mmdb_module(_geo)
 
 
 def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:

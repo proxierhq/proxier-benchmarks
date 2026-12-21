@@ -503,6 +503,9 @@ class TestVersionChecker(unittest.TestCase):
             shutil.copytree(REPO_ROOT / "adapters", tmp_root / "adapters")
             shutil.copy2(REPO_ROOT / "compose.adapters.yaml", tmp_root / "compose.adapters.yaml")
 
+            (tmp_root / "adapters/crawl4ai/requirements.txt").write_text("crawl4ai==0.9.6\nPillow>=11.0,<13.0\n", encoding="utf-8")
+            (tmp_root / "adapters/clearcote/requirements.txt").write_text("clearcote==0.73.0\nPillow>=11.0,<13.0\n", encoding="utf-8")
+
             orig_crawl4ai = (tmp_root / "adapters/crawl4ai/requirements.txt").read_text()
             orig_clearcote = (tmp_root / "adapters/clearcote/requirements.txt").read_text()
 
@@ -630,6 +633,7 @@ class TestVersionChecker(unittest.TestCase):
             tmp_root = Path(tmp)
             shutil.copytree(REPO_ROOT / "adapters", tmp_root / "adapters")
             shutil.copy2(REPO_ROOT / "compose.adapters.yaml", tmp_root / "compose.adapters.yaml")
+            (tmp_root / "adapters/crawl4ai/requirements.txt").write_text("crawl4ai==0.9.6\nPillow>=11.0,<13.0\n", encoding="utf-8")
 
             def fake_fetch(url: str, _headers: dict[str, str] | None = None):
                 if url == "https://pypi.org/pypi/crawl4ai/json":
@@ -675,6 +679,7 @@ class TestVersionChecker(unittest.TestCase):
             tmp_root = Path(tmp)
             shutil.copytree(REPO_ROOT / "adapters", tmp_root / "adapters")
             shutil.copy2(REPO_ROOT / "compose.adapters.yaml", tmp_root / "compose.adapters.yaml")
+            (tmp_root / "adapters/clearcote/requirements.txt").write_text("clearcote==0.73.0\nPillow>=11.0,<13.0\n", encoding="utf-8")
 
             def fake_fetch(url: str, _headers: dict[str, str] | None = None):
                 if url == "https://pypi.org/pypi/clearcote/json":
@@ -737,6 +742,7 @@ class TestVersionChecker(unittest.TestCase):
             tmp_root = Path(tmp)
             shutil.copytree(REPO_ROOT / "adapters", tmp_root / "adapters")
             shutil.copy2(REPO_ROOT / "compose.adapters.yaml", tmp_root / "compose.adapters.yaml")
+            (tmp_root / "adapters/clearcote/requirements.txt").write_text("clearcote==0.73.0\nPillow>=11.0,<13.0\n", encoding="utf-8")
 
             def fake_fetch(url: str, _headers: dict[str, str] | None = None):
                 if url == "https://pypi.org/pypi/clearcote/json":

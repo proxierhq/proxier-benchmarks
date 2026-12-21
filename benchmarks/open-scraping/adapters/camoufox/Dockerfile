@@ -31,11 +31,12 @@ COPY camoufox/app.py /app/app.py
 RUN useradd --create-home --shell /bin/sh adapter \
     && chown -R adapter:adapter /app \
        /usr/local/lib/python3.12/site-packages/camoufox \
+       /usr/local/lib/python3.12/site-packages/camoucore \
        /usr/local/lib/python3.12/site-packages/fpgen
 
 USER adapter
 RUN camoufox fetch \
-    && python3 -c "from camoufox.geolocation import get_mmdb_path; v4, v6 = get_mmdb_path('ipv4'), get_mmdb_path('ipv6'); assert v4.exists() and v6.exists(), f'Camoufox GeoIP MMDB missing: {v4}, {v6}'"
+    && python3 -c "from camoucore.geolocation import get_mmdb_path; v4, v6 = get_mmdb_path('ipv4'), get_mmdb_path('ipv6'); assert v4.exists() and v6.exists(), f'Camoufox GeoIP MMDB missing: {v4}, {v6}'"
 
 EXPOSE 8090
 

@@ -43,6 +43,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         "loaded": False,
     }
     loaded_nav_seqs: set[int] = set()
+    nav_deadline_holder: dict[str, float | None] = {"deadline": None}
 
     def page_setup(page: Any) -> None:
         tracker_holder["tracker"] = attach_main_frame_response_tracker(page)
@@ -128,6 +129,8 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
                 page,
                 req,
                 skip_goto=True,
+                ensure_load_when_skip_goto=True,
+                nav_deadline=nav_deadline_holder["deadline"],
                 tracker=tracker_holder["tracker"],
                 deadline=deadline,
             )
@@ -136,14 +139,17 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
         return page
 
     # Avoid hard network_idle=True (which hangs indefinitely on sites with continuous
-    # beacons/analytics and leaks Chromium processes). Disable Scrapling's built-in
-    # multi-attempt retries (retries=1) and compute fetch timeout AFTER browser startup
-    # so navigation never consumes teardown grace past the caller's deadline.
+    # beacons/analytics and leaks Chromium processes) and keep load_dom=False so
+    # page_action enforces the shared LOAD_CAP_MS full-load wait + settle budget
+    # against a single nav_deadline (Scrapling 0.5.4+ defaults goto to domcontentloaded).
+    # Disable Scrapling's built-in multi-attempt retries (retries=1) and compute fetch
+    # timeout AFTER browser startup so navigation never consumes teardown grace.
     session_kwargs: dict[str, Any] = {
         "headless": False,
         "solve_cloudflare": True,
         "google_search": True,
         "block_webrtc": True,
+        "load_dom": False,
         "network_idle": False,
         "retries": 1,
         "extra_flags": ["--no-sandbox", "--disable-dev-shm-usage"],
@@ -159,6 +165,7 @@ def _scrape_in_worker(req: ScrapeRequest) -> ScrapeResult:
             load_budget_ms = compute_load_timeout_ms(deadline, timeout_sec)
             if load_budget_ms <= 0:
                 raise TimeoutError(f"scrapling exceeded timeout_ms={req.timeout_ms}")
+            nav_deadline_holder["deadline"] = min(deadline, time.monotonic() + load_budget_ms / 1000.0)
             response = session.fetch(req.url, timeout=load_budget_ms)
     except Exception as exc:
         if not is_timeout_error(exc):
