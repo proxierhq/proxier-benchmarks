@@ -6196,6 +6196,73 @@ if __name__ == "__main__":
             self.assertIn("DCL_ONLY", res_cap.html)
             self.assertTrue(res_cap.load_capped)
             self.assertEqual(seen_settle_waits, [])
+
+            # Case 3 (clock-controlled): page_action starts AFTER nav_deadline (26s > 25s cap),
+            # and load fired late at 25.5s -> MUST report load_capped=True and skip settle.
+            # Case 4 (clock-controlled): page_action starts AFTER nav_deadline (26s > 25s cap),
+            # but load fired ON TIME at 10.0s -> MUST report load_capped=False and run bounded settle.
+            import _shared.py_runtime as py_rt
+
+            now = {"t": 100.0}
+            orig_mod_mono = mod.time.monotonic
+            orig_rt_mono = py_rt.time.monotonic
+            try:
+                mod.time.monotonic = lambda: now["t"]  # type: ignore[assignment]
+                py_rt.time.monotonic = lambda: now["t"]  # type: ignore[assignment]
+
+                class _ClockedScraplingPage(_FakeScraplingPage):
+                    def wait_for_timeout(self, ms: int) -> None:
+                        seen_settle_waits.append(ms)
+                        now["t"] += max(0.001, ms / 1000.0)
+                        if len(seen_settle_waits) > 500:
+                            raise AssertionError("settle wait loop exceeded 500 iterations")
+
+                def _fetch_with_load_at(load_offset_sec: float, action_offset_sec: float) -> ScrapeResult:
+                    seen_settle_waits.clear()
+                    now["t"] = 100.0
+
+                    class _TimedSession(_FakeStealthySession):
+                        def fetch(self, url: str, timeout: int = 0) -> object:
+                            page = _ClockedScraplingPage(url)
+                            if callable(self._page_setup):
+                                self._page_setup(page)
+                            resp = types.SimpleNamespace(
+                                status=200,
+                                headers={"content-type": "text/html"},
+                                url=url,
+                                frame=page.main_frame,
+                                request=types.SimpleNamespace(is_navigation_request=lambda: True),
+                            )
+                            for fn in page._listeners.get("response", []):
+                                fn(resp)  # type: ignore[operator]
+                            for fn in page._listeners.get("domcontentloaded", []):
+                                fn()  # type: ignore[operator]
+                            now["t"] = 100.0 + load_offset_sec
+                            page._resource_loaded = True
+                            for fn in page._listeners.get("load", []):
+                                fn()  # type: ignore[operator]
+                            now["t"] = 100.0 + action_offset_sec
+                            if callable(self._page_action):
+                                self._page_action(page)
+                            return types.SimpleNamespace(status=200, headers={"content-type": "text/html"}, url=url, body=b"")
+
+                    orig_sess = mod.StealthySession
+                    mod.StealthySession = _TimedSession  # type: ignore[assignment]
+                    try:
+                        return mod._scrape_in_worker(ScrapeRequest(url="https://example.com/timed", timeout_ms=45_000))
+                    finally:
+                        mod.StealthySession = orig_sess  # type: ignore[assignment]
+
+                late_res = _fetch_with_load_at(load_offset_sec=25.5, action_offset_sec=26.0)
+                self.assertTrue(late_res.load_capped)
+                self.assertEqual(seen_settle_waits, [])
+
+                ontime_res = _fetch_with_load_at(load_offset_sec=10.0, action_offset_sec=26.0)
+                self.assertFalse(ontime_res.load_capped)
+                self.assertGreater(len(seen_settle_waits), 0)
+            finally:
+                mod.time.monotonic = orig_mod_mono  # type: ignore[assignment]
+                py_rt.time.monotonic = orig_rt_mono  # type: ignore[assignment]
         finally:
             for k, v in saved.items():
                 if v is None:

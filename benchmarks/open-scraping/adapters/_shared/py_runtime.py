@@ -1433,6 +1433,7 @@ def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
         "headers": {},
         "url": "",
         "nav_seq": 0,
+        "loaded_nav_times": {},
         "network_tracker": net_tracker,
         "request_listeners_attached": False,
     }
@@ -1470,8 +1471,18 @@ def attach_main_frame_response_tracker(page: Any) -> dict[str, Any]:
         except Exception:
             pass
 
+    def _on_load(*_args: Any) -> None:
+        try:
+            state["loaded_nav_times"][int(state["nav_seq"])] = time.monotonic()
+        except Exception:
+            pass
+
     if hasattr(page, "on"):
         page.on("response", _on_response)
+        try:
+            page.on("load", _on_load)
+        except Exception:
+            pass
         attached_count = 0
         for ev, cb in (
             ("request", _on_request),
@@ -2588,33 +2599,42 @@ def navigate_and_capture_playwright_sync(
             if not _has_committed_document(int(state.get("status") or 0), cur_url, partial_html):
                 raise
     elif ensure_load_when_skip_goto and not hit_load_cap:
-        if nav_deadline is not None:
-            rem_load_ms = int((min(hard_deadline, nav_deadline) - time.monotonic()) * 1000)
+        load_end = (
+            min(hard_deadline, nav_deadline)
+            if nav_deadline is not None
+            else min(
+                hard_deadline,
+                time.monotonic() + compute_load_timeout_ms(hard_deadline, timeout_sec, load_cap_ms=load_cap_ms) / 1000.0,
+            )
+        )
+        cur_seq = int(state.get("nav_seq") or 0)
+        loaded_times = state.get("loaded_nav_times")
+        load_at = loaded_times.get(cur_seq) if isinstance(loaded_times, Mapping) else None
+        if load_at is not None:
+            if load_at > load_end:
+                hit_load_cap = True
         else:
-            rem_load_ms = compute_load_timeout_ms(hard_deadline, timeout_sec, load_cap_ms=load_cap_ms)
-        if rem_load_ms <= 0:
-            ready_complete = False
-            if hasattr(page, "evaluate") and (hard_deadline - time.monotonic()) > 0.1:
-                try:
-                    ready_complete = str(page.evaluate("document.readyState") or "") == "complete"
-                except Exception:
-                    ready_complete = False
-            if not ready_complete:
+            rem_load_ms = int((load_end - time.monotonic()) * 1000)
+            if rem_load_ms <= 0:
                 hit_load_cap = True
-        elif hasattr(page, "wait_for_load_state"):
-            try:
-                page.wait_for_load_state("load", timeout=rem_load_ms)
-            except Exception as exc:
-                if not is_timeout_error(exc):
-                    raise
-                hit_load_cap = True
-                cur_url = _read_page_url_safe(page)
+            elif hasattr(page, "wait_for_load_state"):
                 try:
-                    partial_html = safe_page_content_sync(page, retries=2, deadline=hard_deadline)
-                except Exception:
-                    partial_html = ""
-                if not _has_committed_document(int(state.get("status") or 0), cur_url, partial_html):
-                    raise
+                    page.wait_for_load_state("load", timeout=rem_load_ms)
+                    after_seq = int(state.get("nav_seq") or 0)
+                    after_load_at = loaded_times.get(after_seq) if isinstance(loaded_times, Mapping) else None
+                    if (after_load_at is not None and after_load_at > load_end) or time.monotonic() > load_end:
+                        hit_load_cap = True
+                except Exception as exc:
+                    if not is_timeout_error(exc):
+                        raise
+                    hit_load_cap = True
+                    cur_url = _read_page_url_safe(page)
+                    try:
+                        partial_html = safe_page_content_sync(page, retries=2, deadline=hard_deadline)
+                    except Exception:
+                        partial_html = ""
+                    if not _has_committed_document(int(state.get("status") or 0), cur_url, partial_html):
+                        raise
 
     # Shared post-load network-quiet settle (fresh 500ms quiet window with zero inflight requests,
     # capped at SETTLE_CAP_MS; skipped when load already hit LOAD_CAP_MS).
