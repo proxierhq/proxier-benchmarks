@@ -208,5 +208,16 @@
     "updates": [
       { "type": "requirements_pin", "file": "adapters/zendriver/requirements.txt", "package": "zendriver" }
     ]
+  },
+  {
+    "slug": "diting",
+    "source": "github_release",
+    "repo": "yinnho/diting",
+    "tag_prefix": "v",
+    "license": "Apache-2.0",
+    "frozen": false,
+    "updates": [
+      { "type": "dockerfile_arg", "file": "adapters/diting/Dockerfile", "arg": "DITING_VERSION" }
+    ]
   }
 ]
