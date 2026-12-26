@@ -318,5 +318,21 @@
     "notes": null,
     "enabled": true,
     "live_test_enabled": true
+  },
+  {
+    "slug": "diting",
+    "display_name": "Diting",
+    "kind": "browser",
+    "language": "rust",
+    "default_mode": "Headless Rust + V8 CDP browser (stealth TLS, screenshots)",
+    "headed": false,
+    "supports_screenshots": true,
+    "memory_scope": "container_cgroup",
+    "license": "Apache-2.0",
+    "repo_url": "https://github.com/yinnho/diting",
+    "version_pin": null,
+    "notes": null,
+    "enabled": true,
+    "live_test_enabled": true
   }
 ]

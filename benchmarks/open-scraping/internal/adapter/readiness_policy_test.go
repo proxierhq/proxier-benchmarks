@@ -65,6 +65,11 @@ var allowedReadinessExceptions = map[string][]allowRule{
 	"crawlee-js/app.mjs": {
 		{exactLine: `gotoOptions.waitUntil = "load";`, reason: "aligns Crawlee goto wait condition with shared load policy"},
 	},
+	"diting/app.py": {
+		{exactLine: "time.sleep(0.05)", reason: "browser startup CDP port poll or process-group reap", maxMatches: 2},
+		{exactLine: "proc.wait(timeout=3.0)", reason: "graceful Diting subprocess exit wait"},
+		{exactLine: "proc.wait(timeout=2.0)", reason: "forced Diting subprocess kill reap wait"},
+	},
 	"firecrawl/app.mjs": {
 		{exactLine: "const timer = setTimeout(() => controller.abort(), timeoutMs);", reason: "HTTP request AbortController timeout", maxMatches: 2},
 		{exactLine: "const timer = setTimeout(() => controller.abort(), cleanupBarrierTimeoutMs);", reason: "cleanup barrier AbortController timeout"},

@@ -231,8 +231,8 @@ func TestAdapterManifestIntegrity(t *testing.T) {
 	if err := json.Unmarshal(seedBytes, &contenders); err != nil {
 		t.Fatalf("decode seeds/contenders.json: %v", err)
 	}
-	if len(contenders) != 20 {
-		t.Fatalf("contenders count = %d, want 20", len(contenders))
+	if len(contenders) != 21 {
+		t.Fatalf("contenders count = %d, want 21", len(contenders))
 	}
 
 	composePath := filepath.Join(root, "compose.adapters.yaml")
