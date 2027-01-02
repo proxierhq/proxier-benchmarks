@@ -490,6 +490,23 @@ services:
     networks:
       - proxier-adapters-net
 
+  adapter-diting:
+    init: true
+    image: proxier-adapter-diting:latest
+    container_name: proxier-adapter-diting
+    build:
+      context: ./adapters
+      dockerfile: diting/Dockerfile
+    restart: unless-stopped
+    environment:
+      ADAPTER_BIND_ADDR: ":8090"
+      DITING_ALLOW_PRIVATE_PROXY_HOSTS: "${DITING_ALLOW_PRIVATE_PROXY_HOSTS:-go-engine}"
+    cpus: "1.0"
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      - proxier-adapters-net
+
 networks:
   proxier-adapters-net:
     name: proxier-adapters-net

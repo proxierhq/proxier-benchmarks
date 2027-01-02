@@ -59,6 +59,7 @@ jobs:
         run: |
           PYTHONPATH=benchmarks/open-scraping/adapters python3 -m unittest benchmarks/open-scraping/adapters/_shared/test_py_runtime.py
           PYTHONPATH=benchmarks/open-scraping/adapters python3 -m unittest benchmarks/open-scraping/adapters/_shared/test_readiness_e2e.py
+          PYTHONPATH=benchmarks/open-scraping/adapters python3 -m unittest benchmarks/open-scraping/adapters/diting/test_diting.py
           python3 -m unittest benchmarks/open-scraping/scripts/test_check_contender_versions.py
 
       - name: Node adapter runtime tests

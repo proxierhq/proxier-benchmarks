@@ -20,8 +20,8 @@ func TestLoadRepositorySeeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadContendersFile(%s) error: %v", contendersPath, err)
 	}
-	if len(contenders) != 20 {
-		t.Fatalf("contenders count = %d, want 20", len(contenders))
+	if len(contenders) != 21 {
+		t.Fatalf("contenders count = %d, want 21", len(contenders))
 	}
 
 	noScreenshot := map[string]bool{
@@ -91,8 +91,8 @@ func TestLoadRepositorySeeds(t *testing.T) {
 			}
 		}
 	}
-	if liveEnabledCount != 18 {
-		t.Errorf("live_test_enabled count = %d, want 18", liveEnabledCount)
+	if liveEnabledCount != 19 {
+		t.Errorf("live_test_enabled count = %d, want 19", liveEnabledCount)
 	}
 	if !foundCloak {
 		t.Error("expected cloakbrowser contender in seeds/contenders.json")
